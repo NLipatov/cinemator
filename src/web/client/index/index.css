@@ -1108,6 +1108,9 @@ button:disabled {
   margin-block-start: 0.65rem;
   margin-inline: var(--card-inset);
 }
+.download-progress {
+  width: calc(100% - 2 * var(--card-inset));
+}
 .download-card-status {
   font-size: 0.8rem;
   color: var(--color-muted);
