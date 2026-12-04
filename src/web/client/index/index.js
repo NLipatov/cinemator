@@ -169,12 +169,13 @@ import { t, setText, number, errorKey } from './i18n.js';
     let videoFiles = [];
     let selectedVideoIndex = null;
     let videoMenuState = null;
-    const audioPreferences = new Map();
-    function preferredAudioIndex(downloadID) {
-      if (audioPreferences.has(downloadID)) return audioPreferences.get(downloadID);
+    const trackPreferences = new Map();
+    function preferredTrackIndex(type, downloadID) {
+      const key = `cinemator-${type}:${downloadID}`;
+      if (trackPreferences.has(key)) return trackPreferences.get(key);
       try {
-        const index = JSON.parse(localStorage.getItem(`cinemator-audio:${downloadID}`));
-        if (Number.isSafeInteger(index) && index >= 0) return index;
+        const index = JSON.parse(localStorage.getItem(key));
+        if (Number.isSafeInteger(index) && index >= (type === 'audio' ? 0 : -1)) return index;
       } catch {}
       return null;
     }
@@ -1260,9 +1261,11 @@ import { t, setText, number, errorKey } from './i18n.js';
         if (isStale(request.id)) return;
         tracksReady = true;
         setOptions($('audioTracks'), info.audioTracks?.length ? info.audioTracks.map(track => ({ value: track.index, label: () => formatTrackLabel(track, 'audio'), summary: () => trackLanguage(track) || track.title || number(track.index + 1) })) : [{ value: 0, label: () => t('player.default') }]);
-        const preferred = preferredAudioIndex(activeDownloadID);
-        if (info.audioTracks?.some(track => track.index === preferred)) selectTrack('audioTracks', preferred);
+        const preferredAudio = preferredTrackIndex('audio', activeDownloadID);
+        if (info.audioTracks?.some(track => track.index === preferredAudio)) selectTrack('audioTracks', preferredAudio);
         setOptions($('subtitleTracks'), [{ value: -1, label: () => t('player.none'), summary: () => t('player.off') }, ...(info.subtitles || []).map(track => ({ value: track.index, label: () => formatTrackLabel(track, 'subtitle'), summary: () => trackLanguage(track) || track.title || number(track.index + 1) }))]);
+        const preferredSubtitle = preferredTrackIndex('subtitle', activeDownloadID);
+        if (info.subtitles?.some(track => track.index === preferredSubtitle)) selectTrack('subtitleTracks', preferredSubtitle);
         updateTrackLabels();
         updateSubtitleDelay();
         showMsg('fileMsg', '');
@@ -1365,7 +1368,8 @@ import { t, setText, number, errorKey } from './i18n.js';
     }
 
     $('play').onclick = launchPlayback;
-    ['audioTracks', 'subtitleTracks'].forEach(id => {
+    ['audio', 'subtitle'].forEach(type => {
+      const id = type + 'Tracks';
       $(id).addEventListener('click', event => {
         const option = event.target.closest('[data-value]');
         if (!option || option.disabled || !tracksReady) return;
@@ -1373,11 +1377,12 @@ import { t, setText, number, errorKey } from './i18n.js';
         selectTrack(id, option.dataset.value);
         updateTrackLabels();
         closePlayerMenu(true);
-        if (id === 'audioTracks' && activeDownloadID && tracksReady) {
-          const index = Number(selectedTrack('audioTracks'));
-          if (Number.isSafeInteger(index) && index >= 0) {
-            audioPreferences.set(activeDownloadID, index);
-            try { localStorage.setItem(`cinemator-audio:${activeDownloadID}`, String(index)); } catch {}
+        if (activeDownloadID) {
+          const index = Number(selectedTrack(id));
+          if (Number.isSafeInteger(index) && index >= (type === 'audio' ? 0 : -1)) {
+            const key = `cinemator-${type}:${activeDownloadID}`;
+            trackPreferences.set(key, index);
+            try { localStorage.setItem(key, String(index)); } catch {}
           }
         }
         updateSubtitleDelay();
