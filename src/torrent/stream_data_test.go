@@ -267,7 +267,7 @@ func TestFinishConversionMakesBaseHLSTheReadyArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := []FileInfo{{Index: 1, Name: "feature.mkv", Size: 10}}
-	if _, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, files); err != nil {
+	if _, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, "", files); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.beginPreparation(context.Background(), id, 1); err != nil {

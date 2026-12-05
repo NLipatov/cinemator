@@ -2,12 +2,32 @@ import { t, setText, number, errorKey } from './i18n.js';
 
     // Main logic
     const $ = id => document.getElementById(id);
-    async function apiFetch(input, init) {
-      const response = await window.fetch(input, init);
+    function updateText(element, text) {
+      if (element.textContent !== text) element.textContent = text;
+    }
+    function updateAttribute(element, attribute, value) {
+      if (element.getAttribute(attribute) === value) return;
+      if (value === null) element.removeAttribute(attribute);
+      else element.setAttribute(attribute, value);
+    }
+    function updateHidden(element, hidden) {
+      if (element.hidden !== hidden) element.hidden = hidden;
+    }
+    function updateProgress(bar, progress) {
+      updateHidden(bar, !progress || progressUnavailable || progress.totalBytes <= 0);
+      if (!bar.hidden) updateAttribute(bar, 'value', String(Math.min(1, progress.downloadedBytes / progress.totalBytes)));
+    }
+
+    function checkSession(response) {
       if (response.status === 401) {
         window.location.replace('/login');
         throw new Error('auth.sessionExpired');
       }
+    }
+
+    async function apiFetch(input, init) {
+      const response = await window.fetch(input, init);
+      checkSession(response);
       return response;
     }
 
@@ -51,7 +71,7 @@ import { t, setText, number, errorKey } from './i18n.js';
         details.append(summary, document.createElement('pre'));
         container.appendChild(details);
       }
-      details.querySelector('pre').textContent = diagnostic;
+      updateText(details.querySelector('pre'), diagnostic);
     }
 
     const versionLabel = $('appVersion');
@@ -96,16 +116,25 @@ import { t, setText, number, errorKey } from './i18n.js';
     }
 
     let hls = null;
+    const playbackOffsets = new WeakMap();
     let subtitleDelay = parseFloat(localStorage.getItem('subtitle-delay') || '0');
     let msgTimeout = null;
     let subtitleWaitTimer = null;
     let lastStreamActivityAt = 0;
     let downloadCatalog = [];
-    let downloadsLoading = false;
-    let downloadsRefreshQueued = false;
+    let downloadLoad = null;
+    let queuedDownloadLoad = null;
+    let downloadLoadController = null;
     let lastDownloadCatalogRefreshAt = 0;
     let downloadEvents = null;
-    let downloadPollingTimer = null;
+    let downloadStreamReady = false;
+    let downloadLegacyEvents = false;
+    let downloadSnapshotVersion = 0;
+    let downloadCatalogLoaded = false;
+    let downloadRefreshTimer = null;
+    let downloadReconnectTimer = null;
+    let lastDownloadEventAt = 0;
+    const downloadUpdateWaiters = new Set();
     const downloadSamples = new Map();
     let progressUnavailable = false;
     let openDownloadMenuID = null;
@@ -125,6 +154,8 @@ import { t, setText, number, errorKey } from './i18n.js';
     let filesRequestController = null;
     const downloadFallbackInitialMs = 5000;
     const downloadFallbackPollingMs = 30000;
+    const downloadRequestTimeoutMs = 15000;
+    const downloadHeartbeatTimeoutMs = 40000;
     const isStale = id => id !== requestSeq;
     function cancelFlowRequest() {
       requestSeq++;
@@ -331,8 +362,8 @@ import { t, setText, number, errorKey } from './i18n.js';
       return t('downloads.short.' + unit, {count: Math.floor(minutes / size)}).replaceAll(' ', '\u00a0');
     }
 
-    function formatDownloadState(download) {
-      if (download.status === 'ready') return formatExpiry(download.expiresAt);
+    function formatDownloadState(download, expiryText) {
+      if (download.status === 'ready') return expiryText;
       if (download.status === 'preparing') return t('downloads.preparing');
       if (download.status === 'failed') return t('progress.failed');
       if (download.status === 'expired') return t('downloads.expired');
@@ -381,14 +412,19 @@ import { t, setText, number, errorKey } from './i18n.js';
       return null;
     }
 
-    function rememberPlayback(video, magnet, fileIndex) {
+    function playbackTime(video) {
+      return (playbackOffsets.get(video) ?? 0) + video.currentTime;
+    }
+
+    function rememberPlayback(video, magnet, fileIndex, initialPosition = 0) {
       let lastSavedAt = -Infinity;
       function savePosition() {
         if (video !== $('video')) return;
         const download = downloadCatalog.find(download => download.magnet === magnet);
         if (!download) return;
-        const time = video.currentTime;
-        if (!video.ended && (!Number.isFinite(time) || time < 1)) return;
+        const time = playbackTime(video);
+        if (!video.ended && (!Number.isFinite(time) || video.currentTime < 1 || time < initialPosition)) return;
+        initialPosition = 0;
         lastSavedAt = performance.now();
         try {
           const key = `cinemator-playback:${download.id}`;
@@ -397,7 +433,9 @@ import { t, setText, number, errorKey } from './i18n.js';
             const position = { fileIndex, time };
             // An unfinished EVENT playlist reports only its prepared duration.
             if (download.status === 'ready' && download.selectedFileIndex === fileIndex &&
-                Number.isFinite(video.duration) && video.duration > 0) position.duration = video.duration;
+                Number.isFinite(video.duration) && video.duration > 0) {
+              position.duration = (playbackOffsets.get(video) ?? 0) + video.duration;
+            }
             localStorage.setItem(key, JSON.stringify(position));
           }
         } catch {
@@ -458,14 +496,12 @@ import { t, setText, number, errorKey } from './i18n.js';
         stage = t('progress.reconnectingServer');
         details = t('progress.unavailable');
       }
-      $('preparationStage').textContent = stage;
-      const bar = $('preparationProgress');
-      bar.hidden = !matches || progressUnavailable || progress.totalBytes <= 0;
-      if (!bar.hidden) bar.value = Math.min(1, progress.downloadedBytes / progress.totalBytes);
-      $('preparationDetails').textContent = details;
+      updateText($('preparationStage'), stage);
+      updateProgress($('preparationProgress'), matches ? progress : null);
+      updateText($('preparationDetails'), details);
       renderErrorDetails($('preparationDetails').parentElement,
         selected && download.status === 'failed' ? download.preparationError : '');
-      $('preparationVideo').textContent = matches && !progressUnavailable ? preparedVideo(progress) : '';
+      updateText($('preparationVideo'), matches && !progressUnavailable ? preparedVideo(progress) : '');
     }
 
     function downloadMenuToggle(menu) {
@@ -524,6 +560,7 @@ import { t, setText, number, errorKey } from './i18n.js';
     function renderThumbnail(image, download, file) {
       const url = file && download.magnet && download.status === 'ready' ? `/api/hls/${encodeURIComponent(download.id)}_${file.index}_a-1_s-1/thumbnail-v3.jpg` : '';
       if (!url) {
+        if (!image.hasAttribute('src')) return;
         image.removeAttribute('src');
         delete image.dataset.url;
         image.classList.remove('loaded');
@@ -542,177 +579,304 @@ import { t, setText, number, errorKey } from './i18n.js';
       image.src = url + (changed ? '' : `?retry=${Math.floor(Date.now() / 30000)}`);
     }
 
-    function renderDownloads(downloads) {
+    function createDownloadRow(template, id) {
+      const row = template.content.firstElementChild.cloneNode(true);
+      row.dataset.id = id;
+      row.querySelector('.download-expiry').id = `download-expiry-${id}`;
+      row.querySelector('.download-options').id = `download-options-${id}`;
+      for (const button of row.querySelectorAll('button[data-action]')) button.dataset.id = id;
+      for (const trigger of row.querySelectorAll('.download-menu > button')) trigger.setAttribute('aria-controls', `download-options-${id}`);
+      for (const item of row.querySelectorAll('[role="menuitem"]')) item.tabIndex = -1;
+      row.querySelector('.download-more').removeAttribute('data-i18n-aria-label');
+      return row;
+    }
+
+    function renderDownloadActivity(row, active) {
+      row.classList.toggle('active', active);
+      updateHidden(row.querySelector('.download-current'), !active);
+      updateAttribute(row.querySelector('.download-open'), 'aria-current', active ? 'true' : null);
+    }
+
+    function focusDownloadAt(index) {
+      const rows = $('downloadsList').children;
+      const row = rows[Math.min(index, rows.length - 1)];
+      (row?.querySelector('.download-open') || $('addDownloadBtn')).focus({ preventScroll: true });
+    }
+
+    function renderDownloads(downloads, changedIDs = null) {
       const list = $('downloadsList');
-      $('downloadsCount').textContent = number(downloads.length);
+      updateText($('downloadsCount'), number(downloads.length));
       const focused = list.contains(document.activeElement) ? document.activeElement : null;
-      const restoreMenuID = openDownloadMenuID;
-      openDownloadMenuID = null;
-      downloadMenuResizeObserver.disconnect();
+      const focusedIndex = focused ? Array.prototype.indexOf.call(list.children, focused.closest('.download-row')) : -1;
       if (!downloads.length) {
-        const empty = document.createElement('div');
-        empty.className = 'downloads-empty';
-        empty.textContent = t('downloads.empty');
-        list.replaceChildren(empty);
+        closeDownloadMenus();
+        let empty = list.querySelector('.downloads-empty');
+        if (!empty) {
+          empty = document.createElement('div');
+          empty.className = 'downloads-empty';
+          list.replaceChildren(empty);
+        }
+        updateText(empty, t('downloads.empty'));
+        if (focused && !focused.isConnected) focusDownloadAt(focusedIndex);
+        if (videoMenuState) renderVideoMenu();
         return;
       }
 
       const template = $('downloadRowTemplate');
       const rows = new Map(Array.from(list.querySelectorAll('.download-row'), row => [row.dataset.id, row]));
       list.querySelector('.downloads-empty')?.remove();
+      let expiryDateFormat;
       downloads.forEach((download, index) => {
-        const row = rows.get(download.id) || template.content.firstElementChild.cloneNode(true);
+        const row = rows.get(download.id) || createDownloadRow(template, download.id);
         rows.delete(download.id);
-        row.dataset.id = download.id;
-        row.dataset.status = download.status;
-        row.classList.toggle('active', download.id === activeDownloadID);
-        row.querySelector('.download-current').hidden = download.id !== activeDownloadID;
-        setText(row.querySelector('.download-current'), 'downloads.nowPlaying');
-        row.querySelectorAll('button[data-action]').forEach(button => {
-          button.dataset.id = download.id;
-        });
-        if (download.id === activeDownloadID) {
-          row.querySelector('.download-open').setAttribute('aria-current', 'true');
-        } else {
-          row.querySelector('.download-open').removeAttribute('aria-current');
+        if (changedIDs && !changedIDs.has(download.id) && row.isConnected) {
+          if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+          return;
         }
+        updateAttribute(row, 'data-status', download.status);
+        const active = download.id === activeDownloadID;
+        const open = row.querySelector('.download-open');
+        renderDownloadActivity(row, active);
         const files = download.files || [];
         const position = readPlaybackPosition(download);
-        const selectedIndex = download.id === activeDownloadID && !$('playerWorkspace').hidden ?
+        const selectedIndex = active && !$('playerWorkspace').hidden ?
           selectedVideoIndex : position?.fileIndex ?? download.selectedFileIndex;
         const file = files.find(file => file.index === selectedIndex) || files[0];
-        row.dataset.fileIndex = file?.index ?? '';
+        updateAttribute(row, 'data-file-index', String(file?.index ?? ''));
         const title = downloadTitle(download);
-        row.querySelector('.download-title').textContent = title;
+        updateText(row.querySelector('.download-title'), title);
         const expiry = row.querySelector('.download-expiry');
         const expiresAt = new Date(download.expiresAt);
         const hasExpiry = Number.isFinite(expiresAt.getTime()) && expiresAt.getUTCFullYear() > 1;
         const storage = row.querySelector('.download-storage-button');
-        storage.hidden = download.status !== 'ready' && !hasExpiry;
-        storage.setAttribute('aria-label', `${t('downloads.storage')}: ${formatExpiry(download.expiresAt)} · ${title}`);
-        storage.querySelector('.download-storage-label').textContent = compactExpiry(download.expiresAt);
-        expiry.textContent = formatExpiry(download.expiresAt);
-        expiry.id = `download-expiry-${download.id}`;
+        updateHidden(storage, download.status !== 'ready' && !hasExpiry);
+        const expiryText = formatExpiry(download.expiresAt);
+        const state = formatDownloadState(download, expiryText);
+        updateAttribute(storage, 'aria-label', `${t('downloads.storage')}: ${expiryText} · ${title}`);
+        updateText(storage.querySelector('.download-storage-label'), compactExpiry(download.expiresAt));
+        updateText(expiry, expiryText);
         const expiryDate = row.querySelector('.download-expiry-date');
-        expiryDate.hidden = !hasExpiry;
-        expiryDate.textContent = hasExpiry ? new Intl.DateTimeFormat(document.documentElement.lang, {dateStyle: 'long', timeStyle: 'short'}).format(expiresAt) : '';
-        if (hasExpiry) expiryDate.dateTime = expiresAt.toISOString();
-        else expiryDate.removeAttribute('datetime');
-        if (storage.hidden) row.querySelector('.download-open').removeAttribute('aria-describedby');
-        else row.querySelector('.download-open').setAttribute('aria-describedby', expiry.id);
+        updateHidden(expiryDate, !hasExpiry);
+        if (hasExpiry) {
+          expiryDateFormat ??= new Intl.DateTimeFormat(document.documentElement.lang, { dateStyle: 'long', timeStyle: 'short' });
+          updateText(expiryDate, expiryDateFormat.format(expiresAt));
+          updateAttribute(expiryDate, 'datetime', expiresAt.toISOString());
+        } else {
+          updateText(expiryDate, '');
+          updateAttribute(expiryDate, 'datetime', null);
+        }
+        updateAttribute(open, 'aria-describedby', storage.hidden ? null : expiry.id);
         const videosButton = row.querySelector('.download-videos');
-        videosButton.hidden = files.length <= 1;
+        updateHidden(videosButton, files.length <= 1);
         setText(videosButton, 'downloads.videos', { count: files.length });
         const saved = position?.fileIndex === file?.index ? position : null;
-        row.querySelector('.download-open').setAttribute('aria-label', [
+        updateAttribute(open, 'aria-label', [
           saved ? t('downloads.resume', { time: formatPlaybackTime(saved.time) }) : t('player.play'), title, files.length > 1 ? file?.name : '',
         ].filter(Boolean).join(' · '));
-        row.querySelector('[data-action="restart"]').hidden = !download.magnet || !file;
+        updateHidden(row.querySelector('[data-action="restart"]'), !download.magnet || !file);
         const duration = saved?.duration;
         const durationLabel = row.querySelector('.download-duration');
-        durationLabel.hidden = !Number.isFinite(duration) || duration <= 0;
-        if (!durationLabel.hidden) durationLabel.textContent = formatPlaybackTime(duration);
+        updateHidden(durationLabel, !Number.isFinite(duration) || duration <= 0);
+        if (!durationLabel.hidden) updateText(durationLabel, formatPlaybackTime(duration));
         const watched = row.querySelector('.download-watched');
-        watched.hidden = durationLabel.hidden;
-        if (!watched.hidden) watched.style.setProperty('--watched-percent', `${Math.min(100, 100 * saved.time / duration)}%`);
-        renderThumbnail(row.querySelector('.download-preview'), download, file);
-        row.querySelector('.download-size').textContent = formatDownloadSize(download);
-        row.querySelector('.download-meta-text').textContent = formatDownloadState(download);
-        row.querySelector('.download-meta-text').classList.remove('has-progress');
-        renderErrorDetails(row, download.preparationError);
-        row.querySelector('.download-progress').hidden = true;
-        const progressAtPlayer = download.id === activeDownloadID && !$('warnMsg').hidden &&
-          download.progress?.fileIndex === selectedVideoIndex;
-        if (progressAtPlayer) {
-          row.querySelector('.download-meta-text').textContent = progressUnavailable ? t('progress.reconnecting') :
-            download.progress.stage === 'playable' && !flowRequestController ? t('downloads.ready') : t('downloads.preparing');
-        } else if (download.progress) {
-          row.querySelector('.download-size').textContent = '';
-          const meta = row.querySelector('.download-meta-text');
-          meta.classList.add('has-progress');
-          meta.textContent = progressUnavailable ? t('progress.reconnectingDetails') :
-            `${preparationStage(download.progress)} · ${preparationDetails(download.progress)} · ${preparedVideo(download.progress)}`;
-          const bar = row.querySelector('.download-progress');
-          bar.hidden = progressUnavailable || download.progress.totalBytes <= 0;
-          if (!bar.hidden) bar.value = Math.min(1, download.progress.downloadedBytes / download.progress.totalBytes);
+        updateHidden(watched, durationLabel.hidden);
+        if (!watched.hidden) {
+          const percent = `${Math.min(100, 100 * saved.time / duration)}%`;
+          if (watched.style.getPropertyValue('--watched-percent') !== percent) watched.style.setProperty('--watched-percent', percent);
         }
+        renderThumbnail(row.querySelector('.download-preview'), download, file);
+        renderErrorDetails(row, download.preparationError);
+        const progress = download.progress;
+        const progressAtPlayer = active && !$('warnMsg').hidden && progress?.fileIndex === selectedVideoIndex;
+        const progressAtCard = !progressAtPlayer && progress;
+        const meta = row.querySelector('.download-meta-text');
+        meta.classList.toggle('has-progress', Boolean(progressAtCard));
+        updateText(row.querySelector('.download-size'), progressAtCard ? '' : formatDownloadSize(download));
+        if (progressAtPlayer) {
+          updateText(meta, progressUnavailable ? t('progress.reconnecting') :
+            progress.stage === 'playable' && !flowRequestController ? t('downloads.ready') : t('downloads.preparing'));
+        } else if (progressAtCard) {
+          updateText(meta, progressUnavailable ? t('progress.reconnectingDetails') :
+            `${preparationStage(progress)} · ${preparationDetails(progress)} · ${preparedVideo(progress)}`);
+        } else {
+          updateText(meta, state);
+        }
+        updateProgress(row.querySelector('.download-progress'), progressAtCard);
 
         const status = row.querySelector('.download-card-status');
-        status.hidden = download.status === 'ready' || download.status === 'awaiting_selection' && files.length > 0;
-        status.textContent = progressAtPlayer ? t('downloads.preparing') : download.progress ?
-          `${preparationStage(download.progress)} · ${preparedVideo(download.progress)}` : formatDownloadState(download);
-        const menu = row.querySelector('.download-menu');
-        menu.querySelector('.download-options').id = `download-options-${download.id}`;
-        for (const trigger of menu.querySelectorAll(':scope > button')) {
-          trigger.setAttribute('aria-controls', `download-options-${download.id}`);
-          trigger.setAttribute('aria-expanded', 'false');
-        }
-        menu.querySelector('.download-extend-group').hidden = download.status !== 'ready';
-        menu.querySelectorAll('[role="menuitem"]').forEach(item => { item.tabIndex = -1; });
-        const toggle = menu.querySelector('.download-more');
-        toggle.setAttribute('aria-label', `${t('downloads.actions')} · ${title}`);
-        toggle.removeAttribute('data-i18n-aria-label');
-        if (download.id === restoreMenuID && !(menu.dataset.kind === 'storage' && storage.hidden)) {
-          openDownloadMenu(menu);
-        } else {
-          menu.classList.remove('open');
-          menu.querySelector('.download-options').hidden = true;
-          toggle.setAttribute('aria-expanded', 'false');
+        updateHidden(status, download.status === 'ready' || download.status === 'awaiting_selection' && files.length > 0);
+        updateText(status, progressAtPlayer ? t('downloads.preparing') : progress ?
+          `${preparationStage(progress)} · ${preparedVideo(progress)}` : state);
+        updateHidden(row.querySelector('.download-extend-group'), download.status !== 'ready');
+        updateAttribute(row.querySelector('.download-more'), 'aria-label', `${t('downloads.actions')} · ${title}`);
+        if (download.id === openDownloadMenuID) {
+          const menu = row.querySelector('.download-menu');
+          if (menu.dataset.kind === 'storage' && storage.hidden) closeDownloadMenus();
+          else updateAttribute(menu.querySelector('.download-options'), 'aria-label', t(menu.dataset.kind === 'storage' ? 'downloads.storage' : 'downloads.actions'));
         }
         if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
       });
+      if (rows.has(openDownloadMenuID)) closeDownloadMenus();
       for (const row of rows.values()) row.remove();
       const openMenu = list.querySelector('.download-menu.open');
       if (openMenu) positionDownloadMenu(openMenu);
-      if (focused?.isConnected && document.activeElement !== focused) {
+      if (focused && !focused.isConnected) {
+        focusDownloadAt(focusedIndex);
+      } else if (focused && document.activeElement !== focused) {
         const target = focused.getClientRects().length ? focused : focused.closest('.download-row')?.querySelector('.download-storage-button:not([hidden]), .download-more');
         target?.focus({ preventScroll: true });
       }
       if (videoMenuState) renderVideoMenu();
     }
 
-    async function loadDownloads({ quiet = false, suppressError = false, progressOnly = false } = {}) {
-      if (downloadsLoading) {
-        downloadsRefreshQueued = true;
-        return;
+    function setDownloadCatalog(downloads, changedIDs = null) {
+      const initial = !downloadCatalogLoaded;
+      const previousActiveID = activeDownloadID;
+      const previousIndex = previousActiveID === null ? -1 : downloadCatalog.findIndex(download => download.id === previousActiveID);
+      const previous = downloadCatalog[previousIndex];
+      downloadCatalogLoaded = true;
+      downloadCatalog = downloads;
+      updateDownloadSamples(downloadCatalog);
+      progressUnavailable = false;
+      const current = findDownload(previousActiveID);
+      const removed = previous && (!current || previous.createdAt !== current.createdAt);
+      const restorePlayerFocus = removed && $('playerWorkspace').contains(document.activeElement);
+      if (removed) {
+        closePlayer({ restoreFocus: false });
+      } else if (!current) {
+        activeDownloadID = downloadCatalog.find(download => download.magnet === activeMagnet)?.id || null;
       }
-      downloadsLoading = true;
+      if (previousActiveID !== activeDownloadID) changedIDs?.add(activeDownloadID);
+      renderDownloads(downloadCatalog, changedIDs);
+      renderPreparationProgress();
+      if (initial) showMsg('downloadsMsg', '');
+      if (removed) showMsg('downloadsMsg', 'downloads.deleted');
+      if (restorePlayerFocus) focusDownloadAt(previousIndex);
+      for (const waiter of downloadUpdateWaiters) waiter();
+    }
+
+    function isDownloadProgress(progress) {
+      if (progress == null) return true;
+      const { fileIndex, stage, downloadedBytes, totalBytes, receivedBytes, peers, preparedSeconds, sampledAt } = progress;
+      return Number.isInteger(fileIndex) && fileIndex >= 0 &&
+        ['analyzing', 'preparing', 'playable'].includes(stage) &&
+        [downloadedBytes, totalBytes, receivedBytes, peers, preparedSeconds].every(value => Number.isFinite(value) && value >= 0) &&
+        typeof sampledAt === 'string' && Number.isFinite(Date.parse(sampledAt));
+    }
+
+    function isDownloadCatalog(downloads) {
+      return Array.isArray(downloads) && downloads.every(download =>
+        download && typeof download.id === 'string' && typeof download.status === 'string' &&
+        (download.title == null || typeof download.title === 'string') &&
+        (download.files == null || Array.isArray(download.files) && download.files.every(file =>
+          file && Number.isInteger(file.index) && typeof file.name === 'string')) &&
+        isDownloadProgress(download.progress));
+    }
+
+    function isDownloadUpdate(update) {
+      const isIDs = ids => Array.isArray(ids) && ids.every(id => typeof id === 'string');
+      return update && typeof update === 'object' && !Array.isArray(update) &&
+        (update.downloads === undefined || isDownloadCatalog(update.downloads)) &&
+        (update.removed === undefined || isIDs(update.removed)) &&
+        (update.order === undefined || isIDs(update.order)) &&
+        (update.progress === undefined || update.progress && typeof update.progress === 'object' &&
+          !Array.isArray(update.progress) && Object.values(update.progress).every(isDownloadProgress));
+    }
+
+    function applyDownloadUpdate({ downloads = [], removed = [], order, progress = {} }) {
+      const catalog = new Map(downloadCatalog.map(download => [download.id, download]));
+      const changedIDs = new Set();
+      for (const id of removed) catalog.delete(id);
+      for (const download of downloads) {
+        catalog.set(download.id, download);
+        changedIDs.add(download.id);
+      }
+      for (const [id, sample] of Object.entries(progress)) {
+        const download = catalog.get(id);
+        if (!download) throw new Error('errors.downloads');
+        catalog.set(id, { ...download, progress: sample });
+        changedIDs.add(id);
+      }
+      if (order && (new Set(order).size !== catalog.size || order.length !== catalog.size ||
+          order.some(id => !catalog.has(id)))) {
+        throw new Error('errors.downloads');
+      }
+      const next = order ? order.map(id => catalog.get(id)) : [...catalog.values()];
+      setDownloadCatalog(next, changedIDs);
+    }
+
+    function loadDownloads(options) {
+      if (downloadStreamReady) return Promise.resolve();
+      if (downloadLoad) {
+        queuedDownloadLoad ??= downloadLoad.then(() => {
+          queuedDownloadLoad = null;
+          return loadDownloads({ quiet: true, suppressError: true });
+        });
+        return queuedDownloadLoad;
+      }
+      downloadLoad = fetchDownloadCatalog(options).finally(() => {
+        downloadLoad = null;
+        scheduleDownloadRefresh();
+      });
+      return downloadLoad;
+    }
+
+    async function fetchDownloadCatalog({ quiet = false, suppressError = false, progressOnly = false } = {}) {
+      const snapshotVersion = downloadSnapshotVersion;
+      const controller = new AbortController();
+      downloadLoadController = controller;
+      const timeout = setTimeout(() => controller.abort(), downloadRequestTimeoutMs);
       if (!quiet) showMsg('downloadsMsg', 'downloads.loading', false, true);
       try {
-        const res = await apiFetch('/api/downloads' + (progressOnly ? '?progress=1' : ''));
+        const res = await window.fetch('/api/downloads' + (progressOnly ? '?progress=1' : ''), { signal: controller.signal });
+        if (snapshotVersion !== downloadSnapshotVersion) return;
+        checkSession(res);
         if (!res.ok) throw await responseError(res, 'errors.downloads');
         const downloads = await res.json();
+        if (snapshotVersion !== downloadSnapshotVersion) return;
+        if (!isDownloadCatalog(downloads)) throw new Error('errors.downloads');
         if (progressOnly) {
           const diskSizes = new Map(downloadCatalog.map(download => [download.id, download.diskSize]));
           downloads.forEach(download => { download.diskSize = diskSizes.get(download.id); });
         } else {
           lastDownloadCatalogRefreshAt = Date.now();
         }
-        downloadCatalog = downloads;
-        updateDownloadSamples(downloadCatalog);
-        progressUnavailable = false;
-        if (!downloadCatalog.some(download => download.id === activeDownloadID)) {
-          const currentMagnet = activeMagnet;
-          activeDownloadID = downloadCatalog.find(download => download.magnet === currentMagnet)?.id || null;
-        }
-        renderDownloads(downloadCatalog);
-        renderPreparationProgress();
+        setDownloadCatalog(downloads);
         if (!quiet) showMsg('downloadsMsg', '');
       } catch (e) {
+        if (snapshotVersion !== downloadSnapshotVersion) return;
         progressUnavailable = true;
         renderDownloads(downloadCatalog);
         renderPreparationProgress();
-        if (!suppressError) {
+        if (!suppressError || !downloadCatalogLoaded && !$('downloadsMsg').classList.contains('error')) {
           showError('downloadsMsg', e, 'errors.downloads');
         }
       } finally {
-        downloadsLoading = false;
-        scheduleDownloadRefresh();
-        if (downloadsRefreshQueued) {
-          downloadsRefreshQueued = false;
-          loadDownloads({ quiet: true, suppressError: true });
-        }
+        clearTimeout(timeout);
+        downloadLoadController = null;
       }
+    }
+
+    async function waitForDownloadUpdate(condition) {
+      if (downloadStreamReady && !condition()) {
+        await new Promise(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            downloadUpdateWaiters.delete(check);
+            resolve();
+          };
+          const check = () => {
+            if (!downloadStreamReady || condition()) finish();
+          };
+          const timer = setTimeout(finish, downloadFallbackInitialMs);
+          downloadUpdateWaiters.add(check);
+        });
+      }
+      if (!condition()) {
+        if (downloadStreamReady) await recoverDownloadEvents(downloadFallbackInitialMs);
+        else await loadDownloads({ quiet: true });
+      }
+      return condition();
     }
 
     function findDownload(id) {
@@ -722,16 +886,7 @@ import { t, setText, number, errorKey } from './i18n.js';
     function setActiveDownload(id) {
       activeDownloadID = id;
       document.querySelectorAll('.download-row[data-id]').forEach(row => {
-        const isActive = row.dataset.id === id;
-        row.classList.toggle('active', isActive);
-        row.querySelector('.download-current').hidden = !isActive;
-        const openBtn = row.querySelector('.download-open');
-        if (!openBtn) return;
-        if (isActive) {
-          openBtn.setAttribute('aria-current', 'true');
-        } else {
-          openBtn.removeAttribute('aria-current');
-        }
+        renderDownloadActivity(row, row.dataset.id === id);
       });
     }
 
@@ -798,7 +953,17 @@ import { t, setText, number, errorKey } from './i18n.js';
           body: JSON.stringify({ days }),
         });
         if (!res.ok) throw await responseError(res, 'errors.extend');
-        await loadDownloads({ quiet: true });
+        if (downloadStreamReady) {
+          const extended = await res.json();
+          const confirmed = await waitForDownloadUpdate(() => {
+            const current = findDownload(id);
+            return !current || current.createdAt !== extended.createdAt ||
+              Date.parse(current.expiresAt) >= Date.parse(extended.expiresAt);
+          });
+          if (!confirmed) throw new Error('errors.downloads');
+        } else {
+          await loadDownloads({ quiet: true });
+        }
         showMsg('downloadsMsg', 'downloads.extended', false, false, { count: days });
       } catch (e) {
         showError('downloadsMsg', e, 'errors.extend');
@@ -815,10 +980,14 @@ import { t, setText, number, errorKey } from './i18n.js';
       try {
         const res = await apiFetch(`/api/downloads/${encodeURIComponent(id)}`, { method: 'DELETE' });
         if (!res.ok) throw await responseError(res, 'errors.delete');
-        if (deletingCurrentDownload && activeDownloadID === id) {
+        if (deletingCurrentDownload && activeMagnet === download.magnet) {
           closePlayer({ restoreFocus: false });
         }
-        await loadDownloads({ quiet: true });
+        const confirmed = await waitForDownloadUpdate(() => {
+          const current = findDownload(id);
+          return !current || current.createdAt !== download.createdAt;
+        });
+        if (!confirmed) throw new Error('errors.downloads');
         if (deletingCurrentDownload || !document.activeElement || document.activeElement === document.body) {
           const row = [...$('downloadsList').children].find(row => row.dataset.id === neighbor?.id);
           (row?.querySelector('.download-open') || $('addDownloadBtn')).focus({ preventScroll: true });
@@ -830,17 +999,23 @@ import { t, setText, number, errorKey } from './i18n.js';
     }
 
     function scheduleDownloadRefresh(delay) {
-      clearTimeout(downloadPollingTimer);
-      downloadPollingTimer = null;
+      clearTimeout(downloadRefreshTimer);
+      downloadRefreshTimer = null;
+      if (downloadStreamReady) {
+        const remaining = downloadHeartbeatTimeoutMs - (Date.now() - lastDownloadEventAt);
+        if (remaining > 0) downloadRefreshTimer = setTimeout(scheduleDownloadRefresh, remaining);
+        else recoverDownloadEvents(downloadFallbackInitialMs);
+        return;
+      }
       if (document.visibilityState === 'hidden') return;
       const preparing = downloadCatalog.some(download => download.status === 'preparing');
       if (delay === undefined) {
         if (preparing || progressUnavailable) delay = 2000;
-        else if (!downloadEvents || downloadEvents.readyState !== EventSource.OPEN) delay = downloadFallbackPollingMs;
+        else if (!downloadLegacyEvents || downloadEvents?.readyState !== EventSource.OPEN) delay = downloadFallbackPollingMs;
         else return;
       }
-      downloadPollingTimer = setTimeout(() => {
-        downloadPollingTimer = null;
+      downloadRefreshTimer = setTimeout(() => {
+        downloadRefreshTimer = null;
         loadDownloads({ quiet: true, suppressError: true,
           progressOnly: Date.now() - lastDownloadCatalogRefreshAt < downloadFallbackPollingMs });
       }, delay);
@@ -848,27 +1023,81 @@ import { t, setText, number, errorKey } from './i18n.js';
 
     function startDownloadEvents() {
       if (!window.EventSource) {
-        scheduleDownloadRefresh(0);
+        loadDownloads();
         return;
       }
 
-      const events = new EventSource('/api/downloads/events');
+      if (!downloadCatalogLoaded) showMsg('downloadsMsg', 'downloads.loading', false, true);
+      scheduleDownloadRefresh(downloadFallbackInitialMs);
+      const events = new EventSource('/api/downloads/events?updates=1');
       downloadEvents = events;
-      events.addEventListener('open', () => {
-        if (downloadEvents === events) {
-          if (!downloadPollingTimer || !downloadCatalog.some(download => download.status === 'preparing')) {
-            scheduleDownloadRefresh();
-          }
+      downloadLegacyEvents = false;
+      events.addEventListener('snapshot', event => {
+        if (downloadEvents !== events) return;
+        try {
+          const downloads = JSON.parse(event.data);
+          if (!isDownloadCatalog(downloads)) throw new Error('errors.downloads');
+          downloadStreamReady = true;
+          downloadSnapshotVersion++;
+          lastDownloadCatalogRefreshAt = Date.now();
+          lastDownloadEventAt = lastDownloadCatalogRefreshAt;
+          setDownloadCatalog(downloads);
+          scheduleDownloadRefresh();
+        } catch {
+          recoverDownloadEvents();
         }
+      });
+      events.addEventListener('update', event => {
+        if (downloadEvents !== events || !downloadStreamReady) return;
+        try {
+          const update = JSON.parse(event.data);
+          if (!isDownloadUpdate(update)) throw new Error('errors.downloads');
+          applyDownloadUpdate(update);
+          lastDownloadEventAt = Date.now();
+        } catch {
+          recoverDownloadEvents();
+        }
+      });
+      events.addEventListener('heartbeat', () => {
+        if (downloadEvents === events && downloadStreamReady) lastDownloadEventAt = Date.now();
       });
       events.addEventListener('changed', () => {
-        loadDownloads({ quiet: true, suppressError: true });
+        if (downloadEvents !== events || downloadStreamReady) return;
+        downloadLegacyEvents = true;
+        loadDownloads({ quiet: downloadCatalogLoaded, suppressError: downloadCatalogLoaded });
       });
       events.addEventListener('error', () => {
-        if (downloadEvents === events) {
-          if (!downloadPollingTimer) scheduleDownloadRefresh(downloadFallbackInitialMs);
-        }
+        if (downloadEvents !== events) return;
+        const wasReady = downloadStreamReady;
+        downloadStreamReady = false;
+        for (const waiter of downloadUpdateWaiters) waiter();
+        if (!downloadCatalogLoaded) loadDownloads();
+        else if (wasReady || !downloadRefreshTimer) scheduleDownloadRefresh(downloadFallbackInitialMs);
       });
+    }
+
+    function stopDownloadEvents() {
+      downloadEvents?.close();
+      downloadEvents = null;
+      downloadStreamReady = false;
+      downloadLegacyEvents = false;
+      downloadSnapshotVersion++;
+      downloadLoadController?.abort();
+      clearTimeout(downloadRefreshTimer);
+      downloadRefreshTimer = null;
+      clearTimeout(downloadReconnectTimer);
+      downloadReconnectTimer = null;
+    }
+
+    function recoverDownloadEvents(reconnectDelay = downloadFallbackPollingMs) {
+      stopDownloadEvents();
+      downloadReconnectTimer = setTimeout(startDownloadEvents, reconnectDelay);
+      return loadDownloads({ quiet: downloadCatalogLoaded });
+    }
+
+    function refreshVisibleDownloads() {
+      if (downloadStreamReady) renderDownloads(downloadCatalog);
+      else loadDownloads({ quiet: true, suppressError: true });
     }
 
     $('downloadsList').addEventListener('click', event => {
@@ -920,23 +1149,25 @@ import { t, setText, number, errorKey } from './i18n.js';
       const menu = document.querySelector('.download-menu.open');
       if (menu) positionDownloadMenu(menu);
     });
-    window.addEventListener('focus', () => {
-      loadDownloads({ quiet: true, suppressError: true });
-    });
+    window.addEventListener('focus', refreshVisibleDownloads);
     document.addEventListener('visibilitychange', () => {
       scheduleDownloadRefresh();
       if (document.visibilityState === 'visible') {
-        loadDownloads({ quiet: true, suppressError: true });
+        refreshVisibleDownloads();
       } else {
         savePlaybackPosition?.();
       }
     });
-    window.addEventListener('pagehide', () => savePlaybackPosition?.());
-    window.addEventListener('beforeunload', () => {
-      if (downloadEvents) downloadEvents.close();
-      clearTimeout(downloadPollingTimer);
+    window.addEventListener('pagehide', () => {
+      savePlaybackPosition?.();
+      stopDownloadEvents();
     });
-    loadDownloads();
+    window.addEventListener('pageshow', event => {
+      if (event.persisted) startDownloadEvents();
+    });
+    setInterval(() => {
+      if (downloadStreamReady && document.visibilityState === 'visible') renderDownloads(downloadCatalog);
+    }, downloadFallbackPollingMs);
     startDownloadEvents();
 
     function setSourceOpen(open) {
@@ -973,7 +1204,7 @@ import { t, setText, number, errorKey } from './i18n.js';
         const files = await res.json();
         if (filesRequestController !== controller) return;
         if (!files.length) throw new Error('errors.noFiles');
-        await loadDownloads({ quiet: true });
+        await waitForDownloadUpdate(() => downloadCatalog.some(download => download.magnet === magnet));
         if (filesRequestController !== controller) return;
         showMsg('magnetMsg', '');
         if ($('magnet').value.trim() === magnet) {
@@ -1049,9 +1280,10 @@ import { t, setText, number, errorKey } from './i18n.js';
           item.dataset.fileIndex = String(file.index);
           item.innerHTML = '<span class="video-file-check" aria-hidden="true">✓</span><span class="video-file-name"></span>';
         }
-        item.querySelector('.video-file-name').textContent = file.name;
-        item.setAttribute('aria-checked', String(file.index === current));
-        item.tabIndex = file.index === current ? 0 : -1;
+        updateText(item.querySelector('.video-file-name'), file.name);
+        updateAttribute(item, 'aria-checked', String(file.index === current));
+        const tabIndex = file.index === current ? 0 : -1;
+        if (item.tabIndex !== tabIndex) item.tabIndex = tabIndex;
         if (popup.children[index] !== item) popup.insertBefore(item, popup.children[index] || null);
       });
       for (const item of items.values()) item.remove();
@@ -1341,17 +1573,27 @@ import { t, setText, number, errorKey } from './i18n.js';
         }, 8000);
       }
       try {
-        const resp = await apiFetch(`/api/hls/prepare?magnet=${encodeURIComponent(magnet)}&file=${idx}&audio=${audio}&subtitle=${subtitle}`, {
+        const video = $('video');
+        const params = new URLSearchParams({ magnet, file: idx, audio, subtitle });
+        if (!supportsHlsJS() && video.canPlayType('application/vnd.apple.mpegurl')) {
+          const playback = crypto.getRandomValues(new Uint32Array(2));
+          params.set('native', [...playback].map(value => value.toString(16).padStart(8, '0')).join(''));
+          if (resumeTime > 0) params.set('resume', resumeTime);
+        }
+        const resp = await apiFetch(`/api/hls/prepare?${params}`, {
           redirect: 'follow',
           signal: request.signal,
         });
         if (!resp.ok) throw await responseError(resp, 'errors.stream');
         if (isStale(requestId)) return;
-        const m3u8 = resp.url.replace(window.location.origin, '') + '?t=' + Date.now();
+        const m3u8 = new URL(resp.url);
+        m3u8.searchParams.set('t', Date.now());
+        const offset = Number(m3u8.searchParams.get('from')) || 0;
         $('player-block').style.display = '';
         document.body.classList.add('has-player');
-        rememberPlayback($('video'), magnet, Number(idx));
-        playHls(m3u8, subtitleSelected, resumeTime);
+        playbackOffsets.set(video, offset);
+        rememberPlayback(video, magnet, Number(idx), m3u8.searchParams.has('from') ? resumeTime : 0);
+        playHls(m3u8.href, subtitleSelected, resumeTime - offset);
         pendingResume = null;
         loadDownloads({ quiet: true });
       } catch (e) {
@@ -1386,7 +1628,7 @@ import { t, setText, number, errorKey } from './i18n.js';
           }
         }
         updateSubtitleDelay();
-        if (changed && wantsPlayback) startPlayback($('video').readyState > 0 ? $('video').currentTime : retryTime);
+        if (changed && wantsPlayback) startPlayback($('video').readyState > 0 ? playbackTime($('video')) : retryTime);
       });
     });
 
@@ -1433,11 +1675,15 @@ import { t, setText, number, errorKey } from './i18n.js';
     }
 
     function showPlaybackError(details) {
-      retryTime = $('video').readyState > 0 ? $('video').currentTime : retryTime;
+      retryTime = $('video').readyState > 0 ? playbackTime($('video')) : retryTime;
       setText($('play'), 'player.retry');
       $('play').hidden = false;
       removeWarning();
       showError('playerMsg', { detail: details }, 'player.playbackError');
+    }
+
+    function supportsHlsJS() {
+      return typeof Hls !== 'undefined' && Hls.isSupported();
     }
 
     function playHls(src, enableSubtitles, resumeTime = 0) {
@@ -1467,7 +1713,7 @@ import { t, setText, number, errorKey } from './i18n.js';
         clearPlaybackError();
         hideWarningOnce();
       }
-      if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+      if (supportsHlsJS()) {
         hls = new Hls({ startPosition: resumeTime });
         hls.loadSource(src);
         hls.attachMedia(video);
@@ -1510,7 +1756,6 @@ import { t, setText, number, errorKey } from './i18n.js';
           }
         });
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        video.src = src;
         video.addEventListener('loadedmetadata', () => {
           if (!current()) return;
           video.currentTime = resumeTime;
@@ -1522,6 +1767,7 @@ import { t, setText, number, errorKey } from './i18n.js';
           if (enableSubtitles) showSubtitleTextTracks(video);
           reapplySubtitleDelay();
         }, { once: true });
+        video.src = src;
       } else {
         removeWarning();
         showError('playerMsg', new Error('player.hlsUnsupported'), 'player.hlsUnsupported');

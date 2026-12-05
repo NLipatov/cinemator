@@ -24,14 +24,20 @@ if (!Object.hasOwn(messages, language)) {
       .find((tag) => Object.hasOwn(messages, tag)) || 'en';
 }
 
-export function number(value, options = {}) {
-  return new Intl.NumberFormat(language, options).format(value);
+const numbers = new Map();
+let plural;
+
+export function number(value, options) {
+  const key = options ? JSON.stringify(options) : '';
+  if (!numbers.has(key)) numbers.set(key, new Intl.NumberFormat(language, options));
+  return numbers.get(key).format(value);
 }
 
 export function t(key, params = {}) {
   let message = messages[language][key] ?? en[key] ?? key;
   if (typeof message === 'object') {
-    message = message[new Intl.PluralRules(language).select(params.count)] ?? message.other;
+    plural ??= new Intl.PluralRules(language);
+    message = message[plural.select(params.count)] ?? message.other;
   }
   return message.replace(/\{(\w+)\}/g, (_, name) =>
     typeof params[name] === 'number' ? number(params[name]) : String(params[name] ?? `{${name}}`),
@@ -46,12 +52,14 @@ export function setText(element, key, params = {}) {
   if (!key) {
     delete element.dataset.i18n;
     delete element.dataset.i18nParams;
-    element.textContent = '';
+    if (element.textContent !== '') element.textContent = '';
     return;
   }
-  element.dataset.i18n = key;
-  element.dataset.i18nParams = JSON.stringify(params);
-  element.textContent = t(key, params);
+  const serialized = JSON.stringify(params);
+  const text = t(key, params);
+  if (element.dataset.i18n !== key) element.dataset.i18n = key;
+  if (element.dataset.i18nParams !== serialized) element.dataset.i18nParams = serialized;
+  if (element.textContent !== text) element.textContent = text;
 }
 
 function localize(root = document) {
@@ -77,6 +85,10 @@ function applyLanguage() {
 
 document.getElementById('languageSelect').addEventListener('change', (event) => {
   if (!Object.hasOwn(messages, event.target.value)) return;
+  if (language !== event.target.value) {
+    numbers.clear();
+    plural = undefined;
+  }
   language = event.target.value;
   applyLanguage();
   document.dispatchEvent(new Event('cinemator:languagechange'));

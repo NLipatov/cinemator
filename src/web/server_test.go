@@ -506,7 +506,7 @@ func TestReadMediaPlaylistWithWaitWaitsForSegment(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	data, err := readMediaPlaylistWithWait(ctx, playlist, time.Second)
+	data, err := readMediaPlaylistWithWait(ctx, playlist, time.Second, nil)
 	if err != nil {
 		t.Fatalf("readMediaPlaylistWithWait() error = %v", err)
 	}

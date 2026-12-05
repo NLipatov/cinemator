@@ -61,7 +61,7 @@ func TestTerminalPreparationCleanupWithDelayedWebseed(t *testing.T) {
 	id := meta.HashInfoBytes().HexString()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	if _, err := store.upsert(ctx, id, "magnet:?xt=urn:btih:"+id, []FileInfo{{Index: 0, Name: info.Name, Size: info.Length}}); err != nil {
+	if _, err := store.upsert(ctx, id, "magnet:?xt=urn:btih:"+id, "", []FileInfo{{Index: 0, Name: info.Name, Size: info.Length}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.finishPreparation(ctx, id, 0, time.Now()); err != nil {

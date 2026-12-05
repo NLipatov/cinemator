@@ -27,7 +27,7 @@ func TestStartHLSPreparationKeepsSameFileBitmapRendition(t *testing.T) {
 	}
 	id := strings.Repeat("a", 40)
 	magnet := "magnet:?xt=urn:btih:" + id
-	if _, err := store.upsert(context.Background(), id, magnet, []FileInfo{{Index: 0, Name: "movie.mkv"}}); err != nil {
+	if _, err := store.upsert(context.Background(), id, magnet, "", []FileInfo{{Index: 0, Name: "movie.mkv"}}); err != nil {
 		t.Fatal(err)
 	}
 	base := streamKey{InfoHash: id, Index: 0, Audio: -1, Subtitle: -1}
@@ -122,7 +122,7 @@ func TestStartStreamWaitsForTorrentCleanup(t *testing.T) {
 			meta := metainfo.MetaInfo{InfoBytes: info}
 			id := meta.HashInfoBytes().HexString()
 			magnet := "magnet:?xt=urn:btih:" + id
-			if _, err := store.upsert(t.Context(), id, magnet, []FileInfo{{Index: 0, Name: "movie.mkv", Size: 1}}); err != nil {
+			if _, err := store.upsert(t.Context(), id, magnet, "", []FileInfo{{Index: 0, Name: "movie.mkv", Size: 1}}); err != nil {
 				t.Fatal(err)
 			}
 			if err := store.finishPreparation(t.Context(), id, 0, time.Now()); err != nil {
@@ -226,7 +226,7 @@ func TestLaunchPreparationRecordsCachedInspectionFailure(t *testing.T) {
 	}
 	id := strings.Repeat("c", 40)
 	magnet := "magnet:?xt=urn:btih:" + id
-	if _, err := store.upsert(t.Context(), id, magnet, []FileInfo{{Index: 0, Name: "movie.mkv"}}); err != nil {
+	if _, err := store.upsert(t.Context(), id, magnet, "", []FileInfo{{Index: 0, Name: "movie.mkv"}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.beginPreparation(t.Context(), id, 0); err != nil {

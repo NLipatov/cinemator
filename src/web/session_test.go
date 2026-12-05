@@ -220,6 +220,41 @@ func TestQRSessionInheritsRenewalBudget(t *testing.T) {
 	}
 }
 
+func TestQRSessionLogoutIsIndependent(t *testing.T) {
+	for _, logoutFrom := range []string{"approver", "device"} {
+		t.Run(logoutFrom, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				auth, handler := sessionServerForTest(t)
+				parent := signedSessionCookieForTest("v2", time.Now().Add(sessionTTL), "1")
+				deviceToken, request, err := auth.startSignInRequest("https://cinemator.test", time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				approvalPath := "/api/auth/sign-in-approvals/" + request.approvalToken
+				if rec := serveRequest(handler, httptest.NewRequest(http.MethodPost, approvalPath, nil), parent); rec.Code != http.StatusNoContent {
+					t.Fatalf("approval status = %d, want 204", rec.Code)
+				}
+				sessionPath := "/api/auth/sign-in-requests/" + deviceToken + "/session"
+				child := responseSessionForTest(t, serveRequest(handler, httptest.NewRequest(http.MethodPost, sessionPath, nil), nil))
+
+				loggedOut, remaining := parent, child
+				if logoutFrom == "device" {
+					loggedOut, remaining = child, parent
+				}
+				if rec := serveRequest(handler, httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil), loggedOut); rec.Code != http.StatusNoContent {
+					t.Fatalf("logout status = %d, want 204", rec.Code)
+				}
+				if rec := serveRequest(handler, httptest.NewRequest(http.MethodGet, "/api/downloads", nil), loggedOut); rec.Code != http.StatusUnauthorized {
+					t.Fatalf("signed-out session status = %d, want 401", rec.Code)
+				}
+				if rec := serveRequest(handler, httptest.NewRequest(http.MethodGet, "/api/downloads", nil), remaining); rec.Code != http.StatusOK {
+					t.Fatalf("other session status = %d, want 200", rec.Code)
+				}
+			})
+		})
+	}
+}
+
 func TestQRSessionCannotOutliveApproval(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		auth, handler := sessionServerForTest(t)
@@ -280,7 +315,7 @@ func responseSessionForTest(t *testing.T, rec *httptest.ResponseRecorder) *http.
 func assertSessionForTest(t *testing.T, cookie *http.Cookie, expiresAt time.Time, renewals int) {
 	t.Helper()
 	parts := strings.Split(cookie.Value, ".")
-	if len(parts) != 5 || parts[0] != "v2" || parts[1] != strconv.FormatInt(expiresAt.Unix(), 10) || parts[3] != strconv.Itoa(renewals) || !cookie.Expires.Equal(expiresAt) {
+	if len(parts) != 6 || parts[0] != sessionVersion || parts[1] != strconv.FormatInt(expiresAt.Unix(), 10) || parts[3] != strconv.Itoa(renewals) || !cookie.Expires.Equal(expiresAt) {
 		t.Errorf("session does not have expected expiry %v and renewal count %d", expiresAt, renewals)
 	}
 }

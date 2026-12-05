@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -27,6 +28,7 @@ type Server struct {
 	auth        *authenticator
 	version     string
 	thumbnailMu sync.Mutex
+	nativeHLS   nativePlaylists
 }
 
 func NewServer(cfg config.Config, version string) (*Server, error) {
@@ -173,38 +175,103 @@ func (s *Server) handleDownloadEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	events := s.mgr.SubscribeDownloadEvents(r.Context())
+	ctx := r.Context()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = http.NewResponseController(w).SetWriteDeadline(deadline)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	events := s.mgr.SubscribeDownloadEvents(ctx)
 	header := w.Header()
 	header.Set("Content-Type", "text/event-stream")
-	header.Set("Cache-Control", "no-cache")
+	if header.Get("Cache-Control") == "" {
+		header.Set("Cache-Control", "no-cache")
+	}
 	header.Set("Connection", "keep-alive")
 	header.Set("X-Accel-Buffering", "no")
 
-	if err := writeSSEEvent(w, "changed"); err != nil {
+	updates := r.URL.Query().Get("updates") == "1"
+	send := func(event string, value any) bool {
+		if ctx.Err() != nil || writeSSEEvent(w, event, value) != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+	var downloads []torrent.Download
+	heartbeat := ""
+	if updates {
+		var err error
+		downloads, err = s.mgr.ListDownloads(ctx, true)
+		if err != nil {
+			if ctx.Err() == nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
+			return
+		}
+		if downloads == nil {
+			downloads = []torrent.Download{}
+		}
+		if !send("snapshot", downloads) {
+			return
+		}
+		// EventSource does not expose comment frames to the client watchdog.
+		heartbeat = "heartbeat"
+	} else if !send("changed", struct{}{}) {
 		return
 	}
-	flusher.Flush()
+	lastDiskSizeRead := time.Now()
 
 	keepAlive := time.NewTicker(25 * time.Second)
 	defer keepAlive.Stop()
+	var refreshTimer *time.Timer
+	var refreshTick <-chan time.Time
+	if updates {
+		refreshTimer = time.NewTimer(downloadProgressInterval)
+		defer refreshTimer.Stop()
+		refreshTick = scheduleDownloadUpdate(refreshTimer, downloads)
+	}
 
 	for {
+		includeDiskSize := true
 		select {
 		case <-r.Context().Done():
 			return
 		case _, ok := <-events:
-			if !ok {
+			if !ok || ctx.Err() != nil {
 				return
 			}
-			if err := writeSSEEvent(w, "changed"); err != nil {
-				return
+			if !updates {
+				if !send("changed", struct{}{}) {
+					return
+				}
+				continue
 			}
-			flusher.Flush()
+		case <-refreshTick:
+			includeDiskSize = time.Since(lastDiskSizeRead) >= 30*time.Second
 		case <-keepAlive.C:
-			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+			if !send(heartbeat, struct{}{}) {
 				return
 			}
-			flusher.Flush()
+			continue
+		}
+
+		next, err := s.mgr.ListDownloads(ctx, includeDiskSize)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("download updates: %v", err)
+			}
+			return
+		}
+		if includeDiskSize {
+			lastDiskSizeRead = time.Now()
+		}
+		update := diffDownloads(downloads, next, includeDiskSize)
+		downloads = next
+		refreshTick = scheduleDownloadUpdate(refreshTimer, downloads)
+		if len(update.Downloads)+len(update.Removed)+len(update.Order)+len(update.Progress) > 0 && !send("update", update) {
+			return
 		}
 	}
 }
@@ -259,6 +326,8 @@ func (s *Server) handleDownloadAction(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "not found", http.StatusNotFound)
 }
 
+const hlsFileWait = 30 * time.Second
+
 func (s *Server) handlePrepareHlsStream(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
@@ -299,10 +368,25 @@ func (s *Server) handlePrepareHlsStream(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, err)
 		return
 	}
-	http.Redirect(
-		w, r,
-		"/api/hls/"+filepath.Base(filepath.Dir(playlist))+"/"+filepath.Base(playlist),
-		http.StatusFound)
+	location := "/api/hls/" + filepath.Base(filepath.Dir(playlist)) + "/" + filepath.Base(playlist)
+	query := r.URL.Query()
+	if playback := query.Get("native"); validNativePlaybackID(playback) {
+		params := url.Values{"native": {playback}}
+		if position, ok := nativePlaybackTime(query.Get("resume")); ok && position > 0 {
+			offset, err := nativeResumeOffset(r.Context(), playlist, position)
+			if err != nil {
+				if r.Context().Err() == nil {
+					http.Error(w, "saved playback position is not ready", http.StatusConflict)
+				}
+				return
+			}
+			if offset != "" {
+				params.Set("from", offset)
+			}
+		}
+		location += "?" + params.Encode()
+	}
+	http.Redirect(w, r, location, http.StatusFound)
 }
 
 func (s *Server) ensureHLSPreparation(ctx context.Context, magnet string, fileIndex int) error {
@@ -355,8 +439,16 @@ func writeJSON(w http.ResponseWriter, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func writeSSEEvent(w io.Writer, event string) error {
-	_, err := fmt.Fprintf(w, "event: %s\ndata: {}\n\n", event)
+func writeSSEEvent(w io.Writer, event string, value any) error {
+	if event == "" {
+		_, err := fmt.Fprint(w, ": keepalive\n\n")
+		return err
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data)
 	return err
 }
 
@@ -381,7 +473,6 @@ func writeAPIError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) handleGetHlsChunk(w http.ResponseWriter, r *http.Request) {
-	const waitTimeout = 30 * time.Second
 	clean := path.Clean("/" + r.URL.Path)
 	clean = strings.TrimPrefix(clean, "/")
 	if clean == "" || clean == "." {
@@ -405,13 +496,32 @@ func (s *Server) handleGetHlsChunk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasSuffix(clean, ".m3u8") {
+		query := r.URL.Query()
+		playback := query.Get("native")
+		native := validNativePlaybackID(playback)
+		from, hasOffset := nativePlaybackTime(query.Get("from"))
+		if native {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		var data []byte
 		var err error
 		playlistName := path.Base(clean)
-		if playlistName == "master.m3u8" || strings.HasPrefix(playlistName, "master_") {
-			data, err = readWithWait(r.Context(), fullPath, waitTimeout)
+		isMaster := playlistName == "master.m3u8" || strings.HasPrefix(playlistName, "master_")
+		if isMaster {
+			data, err = readWithWait(r.Context(), fullPath, hlsFileWait)
+			if err == nil && native {
+				offset := ""
+				if hasOffset {
+					offset = strconv.FormatFloat(from, 'f', -1, 64)
+				}
+				data = nativeMasterPlaylist(data, filepath.Dir(fullPath), playback, offset)
+			}
 		} else {
-			data, err = readMediaPlaylistWithWait(r.Context(), fullPath, waitTimeout)
+			var transform func([]byte) []byte
+			if native && r.Method == http.MethodGet {
+				transform = func(data []byte) []byte { return s.nativeHLS.mediaPlaylist(playback, fullPath, from, data) }
+			}
+			data, err = readMediaPlaylistWithWait(r.Context(), fullPath, hlsFileWait, transform)
 		}
 		if err != nil {
 			http.Error(w, "playlist not found", 404)
@@ -424,7 +534,7 @@ func (s *Server) handleGetHlsChunk(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := waitForPath(r.Context(), fullPath, waitTimeout); err != nil {
+	if err := waitForPath(r.Context(), fullPath, hlsFileWait); err != nil {
 		http.Error(w, "chunk not found", 404)
 		return
 	}
@@ -482,12 +592,17 @@ func readWithWait(ctx context.Context, path string, timeout time.Duration) ([]by
 	return os.ReadFile(path)
 }
 
-func readMediaPlaylistWithWait(ctx context.Context, path string, timeout time.Duration) ([]byte, error) {
+func readMediaPlaylistWithWait(ctx context.Context, path string, timeout time.Duration, transform func([]byte) []byte) ([]byte, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		data, err := os.ReadFile(path)
 		if err == nil && media.HasSegment(string(data)) {
-			return data, nil
+			if transform != nil {
+				data = transform(data)
+			}
+			if data != nil {
+				return data, nil
+			}
 		}
 		if time.Now().After(deadline) {
 			return nil, errors.New("playlist segment not ready")

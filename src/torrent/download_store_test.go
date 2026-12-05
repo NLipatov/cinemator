@@ -24,7 +24,7 @@ func TestDownloadStoreLifecycle(t *testing.T) {
 		{Index: 0, Name: "sample.txt", Size: 4},
 		{Index: 1, Name: "Movies/Feature.mkv", Size: 10},
 	}
-	download, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, files)
+	download, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, "Torrent Folder", files)
 	if err != nil {
 		t.Fatalf("upsert() error = %v", err)
 	}
@@ -113,7 +113,7 @@ func TestDownloadStorePreparationFailureCanBeRetried(t *testing.T) {
 	}
 	id := strings.Repeat("d", 40)
 	files := []FileInfo{{Index: 3, Name: "feature.mkv", Size: 10}}
-	if _, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, files); err != nil {
+	if _, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, "", files); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.beginPreparation(context.Background(), id, 3); err != nil {
@@ -144,7 +144,7 @@ func TestFinishPreparationExpiresLateStaleOutput(t *testing.T) {
 		{Index: 0, Name: "episode-1.mkv", Size: 10},
 		{Index: 1, Name: "episode-2.mkv", Size: 10},
 	}
-	if _, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, files); err != nil {
+	if _, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, "", files); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.beginPreparation(context.Background(), id, 0); err != nil {
@@ -181,7 +181,7 @@ func TestBeginPreparationClearsPreviousExpiry(t *testing.T) {
 	}
 	id := strings.Repeat("e", 40)
 	files := []FileInfo{{Index: 0, Name: "feature.mkv", Size: 10}}
-	if _, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, files); err != nil {
+	if _, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, "", files); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.beginPreparation(context.Background(), id, 0); err != nil {
@@ -233,7 +233,7 @@ func TestDeletePayloadPreservesDownloadMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := strings.Repeat("b", 40)
-	if _, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, nil); err != nil {
+	if _, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	mediaInfo := media.MediaInfo{
@@ -280,7 +280,7 @@ func TestGetMediaInfoUsesPersistentCacheWithoutTorrent(t *testing.T) {
 	}
 	id := strings.Repeat("c", 40)
 	magnet := "magnet:?xt=urn:btih:" + id
-	if _, err := store.upsert(context.Background(), id, magnet, nil); err != nil {
+	if _, err := store.upsert(context.Background(), id, magnet, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	want := media.MediaInfo{
@@ -309,11 +309,11 @@ func TestDownloadStoreExpiredIDs(t *testing.T) {
 
 	expiredID := strings.Repeat("b", 40)
 	activeID := strings.Repeat("c", 40)
-	expired, err := store.upsert(context.Background(), expiredID, "magnet:?xt=urn:btih:"+expiredID, nil)
+	expired, err := store.upsert(context.Background(), expiredID, "magnet:?xt=urn:btih:"+expiredID, "", nil)
 	if err != nil {
 		t.Fatalf("upsert(expired) error = %v", err)
 	}
-	active, err := store.upsert(context.Background(), activeID, "magnet:?xt=urn:btih:"+activeID, nil)
+	active, err := store.upsert(context.Background(), activeID, "magnet:?xt=urn:btih:"+activeID, "", nil)
 	if err != nil {
 		t.Fatalf("upsert(active) error = %v", err)
 	}
@@ -347,7 +347,7 @@ func TestLegacyMultiVideoMigrationClearsObsoleteExpiry(t *testing.T) {
 		{Index: 0, Name: "episode-1.mkv"},
 		{Index: 1, Name: "episode-2.mkv"},
 	}
-	download, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, files)
+	download, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, "", files)
 	if err != nil {
 		t.Fatalf("upsert() error = %v", err)
 	}
@@ -373,6 +373,92 @@ func TestLegacyMultiVideoMigrationClearsObsoleteExpiry(t *testing.T) {
 	}
 	if len(ids) != 0 {
 		t.Fatalf("expiredIDs() = %#v, want none", ids)
+	}
+}
+
+func TestDownloadStoreUsesTorrentNameForMultipleVideos(t *testing.T) {
+	store, err := newDownloadStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 40)
+	magnet := "magnet:?xt=urn:btih:" + id + "&dn=Magnet+Name"
+	files := []FileInfo{
+		{Index: 0, Name: "Season 1/Episode 1.mkv", Size: 10},
+		{Index: 1, Name: "Season 1/Episode 2.MP4", Size: 20},
+		{Index: 2, Name: "poster.jpg", Size: 1},
+	}
+	const title = "Название сериала"
+	for _, name := range []string{title, ""} {
+		download, err := store.upsert(t.Context(), id, magnet, name, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if download.Title != title {
+			t.Fatalf("upsert with torrent name %q returned title %q, want %q", name, download.Title, title)
+		}
+	}
+	downloads, err := store.list(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(downloads) != 1 || downloads[0].Title != title || !reflect.DeepEqual(downloads[0].Files, files) {
+		t.Fatalf("list() = %#v, want %q with original file names and indexes", downloads, title)
+	}
+}
+
+func TestDownloadStoreRepairsLegacyMultiVideoTitle(t *testing.T) {
+	id := strings.Repeat("b", 40)
+	magnet := "magnet:?xt=urn:btih:" + id
+	for _, test := range []struct {
+		name       string
+		magnet     string
+		firstFile  string
+		secondFile string
+		oldTitle   string
+		want       string
+	}{
+		{"magnet display name", magnet + "&dn=The+Collection", "Episode 1.mkv", "Episode 2.mp4", "Episode 2.mp4", "The Collection"},
+		{"common folder", magnet, "The Collection/Season 1/Episode 1.mkv", "The Collection/Season 2/Episode 2.mp4", "Episode 2.mp4", "The Collection"},
+		{"no group name", magnet, "Season 1/Episode 1.mkv", "Season 10/Episode 2.mp4", "Episode 2.mp4", "Torrent bbbbbbbb"},
+		{"invalid magnet", "invalid", "Episode 1.mkv", "Episode 2.mp4", "Episode 2.mp4", "Torrent bbbbbbbb"},
+		{"custom title", magnet + "&dn=Magnet+Name", "Episode 1.mkv", "Episode 2.mp4", "Custom title", "Custom title"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store, err := newDownloadStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy := Download{
+				ID:                id,
+				Magnet:            test.magnet,
+				Title:             test.oldTitle,
+				Status:            DownloadStatusReady,
+				SelectedFileIndex: intPointer(1),
+				Files: []FileInfo{
+					{Index: 0, Name: test.firstFile, Size: 10},
+					{Index: 1, Name: test.secondFile, Size: 20},
+					{Index: 2, Name: "poster.jpg", Size: 1},
+				},
+			}
+			if err := store.writeLockedForTest(legacy); err != nil {
+				t.Fatal(err)
+			}
+			downloads, err := store.list(t.Context(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(downloads) != 1 {
+				t.Fatalf("list() = %#v, want one download", downloads)
+			}
+			download := downloads[0]
+			if download.Title != test.want {
+				t.Fatalf("title = %q, want %q", download.Title, test.want)
+			}
+			if download.Status != legacy.Status || !reflect.DeepEqual(download.SelectedFileIndex, legacy.SelectedFileIndex) {
+				t.Fatalf("list() download = %#v, want ready with file index 1", download)
+			}
+		})
 	}
 }
 
