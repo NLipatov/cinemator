@@ -243,28 +243,22 @@ func (a *authenticator) sessionFromRequest(r *http.Request) *session {
 		return nil
 	}
 	parts := strings.Split(cookie.Value, ".")
-	renewals := maxSessionRenewals
-	switch {
-	case len(parts) == 4 && parts[0] == "v1":
-		// Legacy sessions remain usable, but cannot acquire a new renewal budget.
-	case len(parts) == 5 && parts[0] == "v2", len(parts) == 6 && parts[0] == sessionVersion:
-		renewals, err = strconv.Atoi(parts[3])
-		if err != nil || renewals < 0 || renewals > maxSessionRenewals {
-			return nil
-		}
-	default:
+	if len(parts) != 6 || parts[0] != sessionVersion {
+		return nil
+	}
+	renewals, err := strconv.Atoi(parts[3])
+	if err != nil || renewals < 0 || renewals > maxSessionRenewals {
 		return nil
 	}
 	nonce, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil || len(nonce) != sessionNonceBytes {
 		return nil
 	}
-	signatureIndex := len(parts) - 1
-	providedSignature, err := base64.RawURLEncoding.DecodeString(parts[signatureIndex])
+	providedSignature, err := base64.RawURLEncoding.DecodeString(parts[5])
 	if err != nil {
 		return nil
 	}
-	payload := strings.Join(parts[:signatureIndex], ".")
+	payload := strings.Join(parts[:5], ".")
 	if !hmac.Equal(providedSignature, a.sign(payload)) {
 		return nil
 	}
@@ -276,13 +270,10 @@ func (a *authenticator) sessionFromRequest(r *http.Request) *session {
 	if !expiresAt.After(time.Now()) {
 		return nil
 	}
-	id := parts[2]
-	if parts[0] == sessionVersion {
-		id = parts[4]
-		decoded, err := base64.RawURLEncoding.DecodeString(id)
-		if err != nil || len(decoded) != sessionNonceBytes {
-			return nil
-		}
+	id := parts[4]
+	decodedID, err := base64.RawURLEncoding.DecodeString(id)
+	if err != nil || len(decodedID) != sessionNonceBytes {
+		return nil
 	}
 	a.sessionMu.Lock()
 	revoked := time.Now().Before(a.revoked[id])

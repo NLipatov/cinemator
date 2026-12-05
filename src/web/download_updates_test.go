@@ -51,7 +51,7 @@ func TestDownloadEventsCloseOnLogoutAfterSessionRenewal(t *testing.T) {
 	host := httptest.NewServer(server.handler())
 	t.Cleanup(host.Close)
 
-	original := signedSessionCookieForTest("v2", time.Now().Add(time.Hour), "0")
+	original := signedSessionCookieForTest(time.Now().Add(time.Hour), "0")
 	stream := requestDownloadForTest(t, host, http.MethodGet, "/api/downloads/events?updates=1", original)
 	reader := bufio.NewReader(stream.Body)
 	if snapshot := readSSEBlock(t, reader); !strings.Contains(snapshot, "original") {
