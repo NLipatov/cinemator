@@ -21,25 +21,23 @@ func TestSessionRenewalWindow(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		remaining time.Duration
-		version   string
 		renew     bool
 	}{
-		{"before window", sessionTTL/3 + time.Second, "v2", false},
-		{"at window", sessionTTL / 3, "v2", true},
-		{"inside window", time.Hour, "v2", true},
-		{"legacy cookie", time.Hour, "v1", false},
+		{"before window", sessionTTL/3 + time.Second, false},
+		{"at window", sessionTTL / 3, true},
+		{"inside window", time.Hour, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				_, handler := sessionServerForTest(t)
-				cookie := signedSessionCookieForTest(test.version, time.Now().Add(test.remaining), "1")
+				cookie := signedSessionCookieForTest(time.Now().Add(test.remaining), "1")
 				rec := serveRequest(handler, httptest.NewRequest(http.MethodGet, "/api/downloads", nil), cookie)
 				if rec.Code != http.StatusOK {
 					t.Fatalf("status = %d, want 200", rec.Code)
 				}
 				if !test.renew {
 					if len(rec.Result().Cookies()) != 0 {
-						t.Fatal("session renewed outside its renewal window or from a legacy token")
+						t.Fatal("session renewed outside its renewal window")
 					}
 					return
 				}
@@ -54,32 +52,6 @@ func TestSessionRenewalWindow(t *testing.T) {
 			})
 		})
 	}
-}
-
-func TestQRSessionInheritsLegacyExpiry(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		auth, handler := sessionServerForTest(t)
-		deviceToken, request, err := auth.startSignInRequest("https://cinemator.test", time.Now())
-		if err != nil {
-			t.Fatal(err)
-		}
-		expiresAt := time.Now().Add(time.Hour)
-		parent := signedSessionCookieForTest("v1", expiresAt, "")
-		approved := serveRequest(handler, httptest.NewRequest(http.MethodPost, "/api/auth/sign-in-approvals/"+request.approvalToken, nil), parent)
-		if approved.Code != http.StatusNoContent {
-			t.Fatalf("approval status = %d, want 204", approved.Code)
-		}
-		rec := serveRequest(handler, httptest.NewRequest(http.MethodPost, "/api/auth/sign-in-requests/"+deviceToken+"/session", nil), nil)
-		cookie := responseSessionForTest(t, rec)
-		assertSessionForTest(t, cookie, expiresAt, maxSessionRenewals)
-		if !cookie.Expires.Equal(expiresAt) || cookie.MaxAge != int(time.Hour/time.Second) {
-			t.Fatalf("QR cookie expires %v with MaxAge %d, want %v and 3600", cookie.Expires, cookie.MaxAge, expiresAt)
-		}
-		app := serveRequest(handler, httptest.NewRequest(http.MethodGet, "/api/downloads", nil), cookie)
-		if app.Code != http.StatusOK || len(app.Result().Cookies()) != 0 {
-			t.Fatalf("legacy QR session status = %d, renewal cookies = %d", app.Code, len(app.Result().Cookies()))
-		}
-	})
 }
 
 func TestSessionRenewalLifecycle(t *testing.T) {
@@ -134,8 +106,10 @@ func TestSessionRejectsInvalidTokens(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, handler := sessionServerForTest(t)
 		expiresAt := time.Now().Add(time.Hour)
-		tampered := signedSessionCookieForTest("v2", expiresAt, "1")
+		tampered := signedSessionCookieForTest(expiresAt, "1")
 		parts := strings.Split(tampered.Value, ".")
+		expiryAndNonce := "." + parts[1] + "." + parts[2]
+		invalidID := signedSessionPayloadForTest(strings.Join(parts[:4], ".") + ".short")
 		parts[3] = "0"
 		tampered.Value = strings.Join(parts, ".")
 		for _, test := range []struct {
@@ -143,15 +117,17 @@ func TestSessionRejectsInvalidTokens(t *testing.T) {
 			cookie *http.Cookie
 		}{
 			{"missing", nil},
-			{"expired", signedSessionCookieForTest("v2", time.Now().Add(-time.Second), "0")},
-			{"at expiry", signedSessionCookieForTest("v2", time.Now(), "0")},
-			{"expired legacy", signedSessionCookieForTest("v1", time.Now(), "")},
-			{"negative count", signedSessionCookieForTest("v2", expiresAt, "-1")},
-			{"excess count", signedSessionCookieForTest("v2", expiresAt, strconv.Itoa(maxSessionRenewals+1))},
-			{"missing count", signedSessionCookieForTest("v2", expiresAt, "")},
-			{"invalid count", signedSessionCookieForTest("v2", expiresAt, "abc")},
-			{"overflow count", signedSessionCookieForTest("v2", expiresAt, "99999999999999999999999999999999")},
-			{"unknown version", signedSessionCookieForTest("v3", expiresAt, "0")},
+			{"expired", signedSessionCookieForTest(time.Now().Add(-time.Second), "0")},
+			{"at expiry", signedSessionCookieForTest(time.Now(), "0")},
+			{"unexpired v1", signedSessionPayloadForTest("v1" + expiryAndNonce)},
+			{"unexpired v2", signedSessionPayloadForTest("v2" + expiryAndNonce + ".1")},
+			{"negative count", signedSessionCookieForTest(expiresAt, "-1")},
+			{"excess count", signedSessionCookieForTest(expiresAt, strconv.Itoa(maxSessionRenewals+1))},
+			{"missing count", signedSessionCookieForTest(expiresAt, "")},
+			{"invalid count", signedSessionCookieForTest(expiresAt, "abc")},
+			{"overflow count", signedSessionCookieForTest(expiresAt, "99999999999999999999999999999999")},
+			{"unknown version", signedSessionPayloadForTest("v4" + expiryAndNonce + ".1." + parts[4])},
+			{"invalid session ID", invalidID},
 			{"tampered count", tampered},
 		} {
 			rec := serveRequest(handler, httptest.NewRequest(http.MethodGet, "/api/downloads", nil), test.cookie)
@@ -164,7 +140,7 @@ func TestSessionRejectsInvalidTokens(t *testing.T) {
 
 func TestSessionLogoutDoesNotRenew(t *testing.T) {
 	_, handler := sessionServerForTest(t)
-	cookie := signedSessionCookieForTest("v2", time.Now().Add(time.Hour), "0")
+	cookie := signedSessionCookieForTest(time.Now().Add(time.Hour), "0")
 	rec := serveRequest(handler, httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil), cookie)
 	if responseSessionForTest(t, rec).MaxAge >= 0 {
 		t.Fatal("logout did not remove the session cookie")
@@ -177,7 +153,7 @@ func TestQRSessionInheritsRenewalBudget(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				auth, handler := sessionServerForTest(t)
 				expiresAt := time.Now().Add(time.Hour)
-				parent := signedSessionCookieForTest("v2", expiresAt, strconv.Itoa(count))
+				parent := signedSessionCookieForTest(expiresAt, strconv.Itoa(count))
 				for range 2 {
 					deviceToken, request, err := auth.startSignInRequest("https://cinemator.test", time.Now())
 					if err != nil {
@@ -189,7 +165,7 @@ func TestQRSessionInheritsRenewalBudget(t *testing.T) {
 						t.Fatal("QR approval failed or renewed the approving session")
 					}
 					// Repeated approval by a fresh session cannot overwrite the first approval.
-					fresh := signedSessionCookieForTest("v2", time.Now().Add(sessionTTL), "0")
+					fresh := signedSessionCookieForTest(time.Now().Add(sessionTTL), "0")
 					if serveRequest(handler, httptest.NewRequest(http.MethodPost, approvalPath, nil), fresh).Code != http.StatusNoContent {
 						t.Fatal("repeated approval was not idempotent")
 					}
@@ -225,7 +201,7 @@ func TestQRSessionLogoutIsIndependent(t *testing.T) {
 		t.Run(logoutFrom, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				auth, handler := sessionServerForTest(t)
-				parent := signedSessionCookieForTest("v2", time.Now().Add(sessionTTL), "1")
+				parent := signedSessionCookieForTest(time.Now().Add(sessionTTL), "1")
 				deviceToken, request, err := auth.startSignInRequest("https://cinemator.test", time.Now())
 				if err != nil {
 					t.Fatal(err)
@@ -262,7 +238,7 @@ func TestQRSessionCannotOutliveApproval(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		parent := signedSessionCookieForTest("v2", time.Now().Add(time.Second), "1")
+		parent := signedSessionCookieForTest(time.Now().Add(time.Second), "1")
 		approvalPath := "/api/auth/sign-in-approvals/" + request.approvalToken
 		if serveRequest(handler, httptest.NewRequest(http.MethodPost, approvalPath, nil), parent).Code != http.StatusNoContent {
 			t.Fatal("approval failed")
@@ -292,12 +268,14 @@ func sessionServerForTest(t *testing.T) (*authenticator, http.Handler) {
 	return auth, server.handler()
 }
 
-func signedSessionCookieForTest(version string, expiresAt time.Time, renewals string) *http.Cookie {
-	parts := []string{version, strconv.FormatInt(expiresAt.Unix(), 10), base64.RawURLEncoding.EncodeToString(make([]byte, sessionNonceBytes))}
-	if version != "v1" {
-		parts = append(parts, renewals)
-	}
-	payload := strings.Join(parts, ".")
+func signedSessionCookieForTest(expiresAt time.Time, renewals string) *http.Cookie {
+	nonce := base64.RawURLEncoding.EncodeToString(make([]byte, sessionNonceBytes))
+	return signedSessionPayloadForTest(strings.Join([]string{
+		sessionVersion, strconv.FormatInt(expiresAt.Unix(), 10), nonce, renewals, nonce,
+	}, "."))
+}
+
+func signedSessionPayloadForTest(payload string) *http.Cookie {
 	mac := hmac.New(sha256.New, []byte(testSessionSecret))
 	mac.Write([]byte(payload))
 	return &http.Cookie{Name: sessionCookieName, Value: payload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))}
