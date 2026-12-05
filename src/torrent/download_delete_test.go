@@ -190,7 +190,7 @@ func TestDeleteDownloadCancelsQueuedPreparation(t *testing.T) {
 	id := strings.Repeat("d", 40)
 	magnet := "magnet:?xt=urn:btih:" + id
 	files := []FileInfo{{Index: 0, Name: "feature.mkv", Size: 10}}
-	if _, err := downloads.upsert(context.Background(), id, magnet, files); err != nil {
+	if _, err := downloads.upsert(context.Background(), id, magnet, "", files); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := downloads.beginPreparation(context.Background(), id, 0); err != nil {
@@ -381,7 +381,7 @@ func TestTerminalPreparationCleanupDeletesOnlyTorrentPayload(t *testing.T) {
 	}
 	id := strings.Repeat("e", 40)
 	files := []FileInfo{{Index: 0, Name: "feature.mkv", Size: 10}}
-	if _, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, files); err != nil {
+	if _, err := store.upsert(context.Background(), id, "magnet:?xt=urn:btih:"+id, "", files); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.beginPreparation(context.Background(), id, 0); err != nil {

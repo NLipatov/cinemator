@@ -171,7 +171,7 @@ func TestResumePreparationsSkipsExpiredDownload(t *testing.T) {
 
 	id := strings.Repeat("c", 40)
 	magnet := "magnet:?xt=urn:btih:" + id
-	download, err := store.upsert(context.Background(), id, magnet, []FileInfo{{Index: 0, Name: "feature.mkv"}})
+	download, err := store.upsert(context.Background(), id, magnet, "", []FileInfo{{Index: 0, Name: "feature.mkv"}})
 	if err != nil {
 		t.Fatalf("upsert() error = %v", err)
 	}
@@ -225,7 +225,7 @@ func TestStartHLSPreparationRestartsMissingRuntimeJob(t *testing.T) {
 
 	id := strings.Repeat("d", 40)
 	magnet := "magnet:?xt=urn:btih:" + id
-	if _, err := store.upsert(context.Background(), id, magnet, []FileInfo{{Index: 0, Name: "feature.mkv"}}); err != nil {
+	if _, err := store.upsert(context.Background(), id, magnet, "", []FileInfo{{Index: 0, Name: "feature.mkv"}}); err != nil {
 		t.Fatalf("upsert() error = %v", err)
 	}
 	if _, err := store.beginPreparation(context.Background(), id, 0); err != nil {
@@ -283,7 +283,7 @@ func TestStartHLSPreparationReplacesPreviousFile(t *testing.T) {
 		{Index: 0, Name: "episode-1.mkv"},
 		{Index: 1, Name: "episode-2.mkv"},
 	}
-	if _, err := store.upsert(context.Background(), id, magnet, files); err != nil {
+	if _, err := store.upsert(context.Background(), id, magnet, "", files); err != nil {
 		t.Fatal(err)
 	}
 	client, err := torrentlib.NewClient(torrentlib.TestingConfig(t))
@@ -366,7 +366,7 @@ func TestStartHLSPreparationFinishesPersistedReplacementAfterCancellation(t *tes
 		{Index: 0, Name: "episode-1.mkv"},
 		{Index: 1, Name: "episode-2.mkv"},
 	}
-	if _, err := store.upsert(context.Background(), id, magnet, files); err != nil {
+	if _, err := store.upsert(context.Background(), id, magnet, "", files); err != nil {
 		t.Fatal(err)
 	}
 
@@ -457,7 +457,7 @@ func TestStartHLSPreparationCleansSupersededPartialOutput(t *testing.T) {
 		{Index: 1, Name: "episode-2.mkv"},
 		{Index: 2, Name: "episode-3.mkv"},
 	}
-	if _, err := store.upsert(context.Background(), id, magnet, files); err != nil {
+	if _, err := store.upsert(context.Background(), id, magnet, "", files); err != nil {
 		t.Fatal(err)
 	}
 	client, err := torrentlib.NewClient(torrentlib.TestingConfig(t))
@@ -557,7 +557,7 @@ func TestLaunchPreparationSkipsSupersededFile(t *testing.T) {
 		{Index: 0, Name: "episode-1.mkv"},
 		{Index: 1, Name: "episode-2.mkv"},
 	}
-	if _, err := store.upsert(context.Background(), id, magnet, files); err != nil {
+	if _, err := store.upsert(context.Background(), id, magnet, "", files); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.beginPreparation(context.Background(), id, 0); err != nil {
@@ -607,7 +607,7 @@ func TestStartHLSPreparationSelectsOlderCachedRendition(t *testing.T) {
 		{Index: 0, Name: "episode-1.mkv"},
 		{Index: 1, Name: "episode-2.mkv"},
 	}
-	if _, err := store.upsert(context.Background(), id, magnet, files); err != nil {
+	if _, err := store.upsert(context.Background(), id, magnet, "", files); err != nil {
 		t.Fatalf("upsert() error = %v", err)
 	}
 	if _, err := store.beginPreparation(context.Background(), id, 0); err != nil {
@@ -694,7 +694,7 @@ func TestResumePreparationsCleansFailedPayload(t *testing.T) {
 		{Index: 0, Name: "episode-1.mkv"},
 		{Index: 1, Name: "episode-2.mkv"},
 	}
-	if _, err := store.upsert(context.Background(), id, magnet, files); err != nil {
+	if _, err := store.upsert(context.Background(), id, magnet, "", files); err != nil {
 		t.Fatalf("upsert() error = %v", err)
 	}
 	if _, err := store.beginPreparation(context.Background(), id, 0); err != nil {

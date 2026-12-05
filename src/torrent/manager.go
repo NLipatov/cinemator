@@ -92,7 +92,7 @@ func (m *Manager) GetTorrentFiles(ctx context.Context, magnet string) ([]FileInf
 	for i, f := range files {
 		result[i] = FileInfo{Index: i, Name: f.DisplayPath(), Size: f.Length()}
 	}
-	if _, err := m.downloads.upsert(ctx, hash, magnet, result); err != nil {
+	if _, err := m.downloads.upsert(ctx, hash, magnet, t.Info().BestName(), result); err != nil {
 		log.Printf("GetTorrentFiles: failed to write download metadata: %v", err)
 	} else {
 		m.notifyDownloadsChanged()
@@ -804,13 +804,13 @@ func downloadHasReadyHLS(root, id string) bool {
 func defaultPreparationFile(files []FileInfo) (int, bool) {
 	selected := -1
 	for _, file := range files {
-		switch strings.ToLower(filepath.Ext(file.Name)) {
-		case ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".ogv", ".ts", ".webm", ".wmv":
-			if selected >= 0 {
-				return 0, false
-			}
-			selected = file.Index
+		if !isVideoFile(file.Name) {
+			continue
 		}
+		if selected >= 0 {
+			return 0, false
+		}
+		selected = file.Index
 	}
 	if selected >= 0 {
 		return selected, true
@@ -819,6 +819,14 @@ func defaultPreparationFile(files []FileInfo) (int, bool) {
 		return files[0].Index, true
 	}
 	return 0, false
+}
+
+func isVideoFile(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".ogv", ".ts", ".webm", ".wmv":
+		return true
+	}
+	return false
 }
 
 func hlsDiskSize(root, id string) int64 {
