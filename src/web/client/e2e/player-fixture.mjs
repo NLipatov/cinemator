@@ -17,8 +17,8 @@ audio.writeUInt16LE(16, 34);
 audio.write("data", 36);
 audio.writeUInt32LE(audio.length - 44, 40);
 
-export async function openPlayer(page, { source = "HLS", tracks = 1, language = "en", subtitles = [], files } = {}) {
-  await page.addInitScript((source) => {
+export async function openPlayer(page, { source = "HLS", tracks = 1, language = "en", subtitles = [], files, nativeOffset } = {}) {
+  await page.addInitScript(({ source, nativeOffset }) => {
     // Tests start playback explicitly so seek assertions do not race autoplay.
     document.addEventListener("DOMContentLoaded", () => {
       document.querySelector("#video").autoplay = false;
@@ -28,6 +28,18 @@ export async function openPlayer(page, { source = "HLS", tracks = 1, language = 
       HTMLMediaElement.prototype.canPlayType = function (type) {
         return type === "application/vnd.apple.mpegurl" ? "probably" : canPlayType.call(this, type);
       };
+      if (nativeOffset !== undefined) {
+        const fetchMedia = window.fetch;
+        window.fetch = async (...args) => {
+          const response = await fetchMedia(...args);
+          const url = new URL(response.url);
+          if (url.pathname === "/api/hls/prepare" && url.searchParams.has("resume")) {
+            url.searchParams.set("from", nativeOffset);
+            Object.defineProperty(response, "url", { value: url.href });
+          }
+          return response;
+        };
+      }
       return;
     }
     // Replace only the HLS transport; playback and media events remain real.
@@ -55,7 +67,7 @@ export async function openPlayer(page, { source = "HLS", tracks = 1, language = 
       }
       destroy() {}
     };
-  }, source);
+  }, { source, nativeOffset });
   await openPage(page, "/", language);
   const download = {
     id: "ready",

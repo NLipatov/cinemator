@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -325,6 +326,8 @@ func (s *Server) handleDownloadAction(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "not found", http.StatusNotFound)
 }
 
+const hlsFileWait = 30 * time.Second
+
 func (s *Server) handlePrepareHlsStream(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
@@ -365,10 +368,25 @@ func (s *Server) handlePrepareHlsStream(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, err)
 		return
 	}
-	http.Redirect(
-		w, r,
-		"/api/hls/"+filepath.Base(filepath.Dir(playlist))+"/"+filepath.Base(playlist),
-		http.StatusFound)
+	location := "/api/hls/" + filepath.Base(filepath.Dir(playlist)) + "/" + filepath.Base(playlist)
+	query := r.URL.Query()
+	if playback := query.Get("native"); validNativePlaybackID(playback) {
+		params := url.Values{"native": {playback}}
+		if position, ok := nativePlaybackTime(query.Get("resume")); ok && position > 0 {
+			offset, err := nativeResumeOffset(r.Context(), playlist, position)
+			if err != nil {
+				if r.Context().Err() == nil {
+					http.Error(w, "saved playback position is not ready", http.StatusConflict)
+				}
+				return
+			}
+			if offset != "" {
+				params.Set("from", offset)
+			}
+		}
+		location += "?" + params.Encode()
+	}
+	http.Redirect(w, r, location, http.StatusFound)
 }
 
 func (s *Server) ensureHLSPreparation(ctx context.Context, magnet string, fileIndex int) error {
@@ -455,7 +473,6 @@ func writeAPIError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) handleGetHlsChunk(w http.ResponseWriter, r *http.Request) {
-	const waitTimeout = 30 * time.Second
 	clean := path.Clean("/" + r.URL.Path)
 	clean = strings.TrimPrefix(clean, "/")
 	if clean == "" || clean == "." {
@@ -479,26 +496,36 @@ func (s *Server) handleGetHlsChunk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasSuffix(clean, ".m3u8") {
+		query := r.URL.Query()
+		playback := query.Get("native")
+		native := validNativePlaybackID(playback)
+		from, hasOffset := nativePlaybackTime(query.Get("from"))
+		if native {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		var data []byte
 		var err error
 		playlistName := path.Base(clean)
 		isMaster := playlistName == "master.m3u8" || strings.HasPrefix(playlistName, "master_")
 		if isMaster {
-			data, err = readWithWait(r.Context(), fullPath, waitTimeout)
+			data, err = readWithWait(r.Context(), fullPath, hlsFileWait)
+			if err == nil && native {
+				offset := ""
+				if hasOffset {
+					offset = strconv.FormatFloat(from, 'f', -1, 64)
+				}
+				data = nativeMasterPlaylist(data, filepath.Dir(fullPath), playback, offset)
+			}
 		} else {
-			data, err = readMediaPlaylistWithWait(r.Context(), fullPath, waitTimeout)
+			var transform func([]byte) []byte
+			if native && r.Method == http.MethodGet {
+				transform = func(data []byte) []byte { return s.nativeHLS.mediaPlaylist(playback, fullPath, from, data) }
+			}
+			data, err = readMediaPlaylistWithWait(r.Context(), fullPath, hlsFileWait, transform)
 		}
 		if err != nil {
 			http.Error(w, "playlist not found", 404)
 			return
-		}
-		if playback := r.URL.Query().Get("native"); validNativePlaybackID(playback) {
-			w.Header().Set("Cache-Control", "no-store")
-			if isMaster {
-				data = nativeMasterPlaylist(data, filepath.Dir(fullPath), playback)
-			} else if r.Method == http.MethodGet {
-				data = s.nativeHLS.mediaPlaylist(playback, fullPath, data)
-			}
 		}
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		_, writeErr := w.Write(data)
@@ -507,7 +534,7 @@ func (s *Server) handleGetHlsChunk(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := waitForPath(r.Context(), fullPath, waitTimeout); err != nil {
+	if err := waitForPath(r.Context(), fullPath, hlsFileWait); err != nil {
 		http.Error(w, "chunk not found", 404)
 		return
 	}
@@ -565,12 +592,17 @@ func readWithWait(ctx context.Context, path string, timeout time.Duration) ([]by
 	return os.ReadFile(path)
 }
 
-func readMediaPlaylistWithWait(ctx context.Context, path string, timeout time.Duration) ([]byte, error) {
+func readMediaPlaylistWithWait(ctx context.Context, path string, timeout time.Duration, transform func([]byte) []byte) ([]byte, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		data, err := os.ReadFile(path)
 		if err == nil && media.HasSegment(string(data)) {
-			return data, nil
+			if transform != nil {
+				data = transform(data)
+			}
+			if data != nil {
+				return data, nil
+			}
 		}
 		if time.Now().After(deadline) {
 			return nil, errors.New("playlist segment not ready")

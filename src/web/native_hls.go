@@ -2,11 +2,17 @@ package web
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"cinemator/media"
 )
 
 const (
@@ -20,6 +26,7 @@ type nativePlaylistKey struct {
 }
 
 type nativePlaylistWindow struct {
+	skipped  int
 	segments int
 	lastSeen time.Time
 }
@@ -36,20 +43,59 @@ func validNativePlaybackID(id string) bool {
 	}) == -1
 }
 
-func nativeMasterPlaylist(data []byte, dir, playback string) []byte {
-	lines := strings.Split(string(data), "\n")
-	for _, line := range lines {
+func nativeVideoPlaylist(data []byte, dir string) string {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#") || !strings.HasSuffix(line, ".m3u8") {
-			continue
+		if !strings.HasPrefix(line, "#") && strings.HasSuffix(line, ".m3u8") {
+			return filepath.Join(dir, line)
 		}
-		video, err := os.ReadFile(filepath.Join(dir, line))
+	}
+	return ""
+}
+
+func nativeResumeOffset(ctx context.Context, masterPath string, position float64) (offset string, err error) {
+	master, err := os.ReadFile(masterPath)
+	if err != nil {
+		return "", err
+	}
+	video := nativeVideoPlaylist(master, filepath.Dir(masterPath))
+	if video == "" {
+		return "", errors.New("master playlist has no video")
+	}
+	_, err = readMediaPlaylistWithWait(ctx, video, hlsFileWait, func(data []byte) []byte {
+		if bytes.Contains(data, []byte("#EXT-X-ENDLIST")) {
+			return data
+		}
+		index, start, err := media.PlaylistSegmentAt(data, position)
+		if err != nil || index < 0 {
+			return nil
+		}
+		offset = strconv.FormatFloat(start, 'f', -1, 64)
+		return data
+	})
+	return offset, err
+}
+
+func nativePlaybackTime(value string) (float64, bool) {
+	position, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(position) || math.IsInf(position, 0) || position < 0 {
+		return 0, false
+	}
+	return position, true
+}
+
+func nativeMasterPlaylist(data []byte, dir, playback, from string) []byte {
+	query := "?native=" + playback
+	if from == "" {
+		video, err := os.ReadFile(nativeVideoPlaylist(data, dir))
 		if err == nil && bytes.Contains(video, []byte("#EXT-X-ENDLIST")) {
 			return data
 		}
-		break
+	} else {
+		// The prepare response has already selected this start for the player.
+		query += "&from=" + from
 	}
-	query := "?native=" + playback
+	lines := strings.Split(string(data), "\n")
 	for i, line := range lines {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "#EXT-X-MEDIA:") {
@@ -64,7 +110,7 @@ func nativeMasterPlaylist(data []byte, dir, playback string) []byte {
 	return []byte(strings.Join(lines, "\n"))
 }
 
-func (p *nativePlaylists) mediaPlaylist(playback, path string, data []byte) []byte {
+func (p *nativePlaylists) mediaPlaylist(playback, path string, from float64, data []byte) []byte {
 	key := nativePlaylistKey{playback: playback, path: path}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -82,10 +128,46 @@ func (p *nativePlaylists) mediaPlaylist(playback, path string, data []byte) []by
 	}
 	// Native Chromium starts a live playlist within its last three segments.
 	// Append at most three segments per reload, including after a buffer stall.
-	window := p.windows[key]
+	window, exists := p.windows[key]
+	if !exists && from > 0 {
+		// AAC segment boundaries can differ by a packet from the video.
+		if strings.HasPrefix(filepath.Base(path), "audio_") {
+			from += 0.025
+		}
+		skipped, _, err := media.PlaylistSegmentAt(data, from)
+		if err != nil || skipped < 0 {
+			return nil
+		}
+		window.skipped = skipped
+	}
+	data = skipNativeSegments(data, window.skipped)
+	if data == nil {
+		return nil
+	}
 	prefix, segments := limitNativePlaylist(data, window.segments+nativeSegmentBatch)
-	p.windows[key] = nativePlaylistWindow{segments: max(window.segments, segments), lastSeen: now}
+	window.segments = max(window.segments, segments)
+	window.lastSeen = now
+	p.windows[key] = window
 	return prefix
+}
+
+func skipNativeSegments(data []byte, skip int) []byte {
+	if skip == 0 {
+		return data
+	}
+	prefix, _ := limitNativePlaylist(data, skip)
+	if len(prefix) == len(data) {
+		return nil
+	}
+	header, _ := limitNativePlaylist(data, 0)
+	const tag = "#EXT-X-MEDIA-SEQUENCE:"
+	before, after, sequence := string(header), "", skip
+	if initial, rest, found := strings.Cut(before, tag); found {
+		value, remaining, _ := strings.Cut(rest, "\n")
+		first, _ := strconv.Atoi(value)
+		before, after, sequence = initial, remaining, first+skip
+	}
+	return append([]byte(before+tag+strconv.Itoa(sequence)+"\n"+after), data[len(prefix):]...)
 }
 
 func limitNativePlaylist(data []byte, limit int) ([]byte, int) {

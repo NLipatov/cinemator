@@ -116,6 +116,7 @@ import { t, setText, number, errorKey } from './i18n.js';
     }
 
     let hls = null;
+    const playbackOffsets = new WeakMap();
     let subtitleDelay = parseFloat(localStorage.getItem('subtitle-delay') || '0');
     let msgTimeout = null;
     let subtitleWaitTimer = null;
@@ -411,14 +412,19 @@ import { t, setText, number, errorKey } from './i18n.js';
       return null;
     }
 
-    function rememberPlayback(video, magnet, fileIndex) {
+    function playbackTime(video) {
+      return (playbackOffsets.get(video) ?? 0) + video.currentTime;
+    }
+
+    function rememberPlayback(video, magnet, fileIndex, initialPosition = 0) {
       let lastSavedAt = -Infinity;
       function savePosition() {
         if (video !== $('video')) return;
         const download = downloadCatalog.find(download => download.magnet === magnet);
         if (!download) return;
-        const time = video.currentTime;
-        if (!video.ended && (!Number.isFinite(time) || time < 1)) return;
+        const time = playbackTime(video);
+        if (!video.ended && (!Number.isFinite(time) || video.currentTime < 1 || time < initialPosition)) return;
+        initialPosition = 0;
         lastSavedAt = performance.now();
         try {
           const key = `cinemator-playback:${download.id}`;
@@ -427,7 +433,9 @@ import { t, setText, number, errorKey } from './i18n.js';
             const position = { fileIndex, time };
             // An unfinished EVENT playlist reports only its prepared duration.
             if (download.status === 'ready' && download.selectedFileIndex === fileIndex &&
-                Number.isFinite(video.duration) && video.duration > 0) position.duration = video.duration;
+                Number.isFinite(video.duration) && video.duration > 0) {
+              position.duration = (playbackOffsets.get(video) ?? 0) + video.duration;
+            }
             localStorage.setItem(key, JSON.stringify(position));
           }
         } catch {
@@ -1565,17 +1573,27 @@ import { t, setText, number, errorKey } from './i18n.js';
         }, 8000);
       }
       try {
-        const resp = await apiFetch(`/api/hls/prepare?magnet=${encodeURIComponent(magnet)}&file=${idx}&audio=${audio}&subtitle=${subtitle}`, {
+        const video = $('video');
+        const params = new URLSearchParams({ magnet, file: idx, audio, subtitle });
+        if (!supportsHlsJS() && video.canPlayType('application/vnd.apple.mpegurl')) {
+          const playback = crypto.getRandomValues(new Uint32Array(2));
+          params.set('native', [...playback].map(value => value.toString(16).padStart(8, '0')).join(''));
+          if (resumeTime > 0) params.set('resume', resumeTime);
+        }
+        const resp = await apiFetch(`/api/hls/prepare?${params}`, {
           redirect: 'follow',
           signal: request.signal,
         });
         if (!resp.ok) throw await responseError(resp, 'errors.stream');
         if (isStale(requestId)) return;
-        const m3u8 = resp.url.replace(window.location.origin, '') + '?t=' + Date.now();
+        const m3u8 = new URL(resp.url);
+        m3u8.searchParams.set('t', Date.now());
+        const offset = Number(m3u8.searchParams.get('from')) || 0;
         $('player-block').style.display = '';
         document.body.classList.add('has-player');
-        rememberPlayback($('video'), magnet, Number(idx));
-        playHls(m3u8, subtitleSelected, resumeTime);
+        playbackOffsets.set(video, offset);
+        rememberPlayback(video, magnet, Number(idx), m3u8.searchParams.has('from') ? resumeTime : 0);
+        playHls(m3u8.href, subtitleSelected, resumeTime - offset);
         pendingResume = null;
         loadDownloads({ quiet: true });
       } catch (e) {
@@ -1610,7 +1628,7 @@ import { t, setText, number, errorKey } from './i18n.js';
           }
         }
         updateSubtitleDelay();
-        if (changed && wantsPlayback) startPlayback($('video').readyState > 0 ? $('video').currentTime : retryTime);
+        if (changed && wantsPlayback) startPlayback($('video').readyState > 0 ? playbackTime($('video')) : retryTime);
       });
     });
 
@@ -1657,11 +1675,15 @@ import { t, setText, number, errorKey } from './i18n.js';
     }
 
     function showPlaybackError(details) {
-      retryTime = $('video').readyState > 0 ? $('video').currentTime : retryTime;
+      retryTime = $('video').readyState > 0 ? playbackTime($('video')) : retryTime;
       setText($('play'), 'player.retry');
       $('play').hidden = false;
       removeWarning();
       showError('playerMsg', { detail: details }, 'player.playbackError');
+    }
+
+    function supportsHlsJS() {
+      return typeof Hls !== 'undefined' && Hls.isSupported();
     }
 
     function playHls(src, enableSubtitles, resumeTime = 0) {
@@ -1691,7 +1713,7 @@ import { t, setText, number, errorKey } from './i18n.js';
         clearPlaybackError();
         hideWarningOnce();
       }
-      if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+      if (supportsHlsJS()) {
         hls = new Hls({ startPosition: resumeTime });
         hls.loadSource(src);
         hls.attachMedia(video);
@@ -1734,9 +1756,6 @@ import { t, setText, number, errorKey } from './i18n.js';
           }
         });
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        const nativeSource = new URL(src, window.location.href);
-        const playback = crypto.getRandomValues(new Uint32Array(2));
-        nativeSource.searchParams.set('native', [...playback].map(value => value.toString(16).padStart(8, '0')).join(''));
         video.addEventListener('loadedmetadata', () => {
           if (!current()) return;
           video.currentTime = resumeTime;
@@ -1748,7 +1767,7 @@ import { t, setText, number, errorKey } from './i18n.js';
           if (enableSubtitles) showSubtitleTextTracks(video);
           reapplySubtitleDelay();
         }, { once: true });
-        video.src = nativeSource.href;
+        video.src = src;
       } else {
         removeWarning();
         showError('playerMsg', new Error('player.hlsUnsupported'), 'player.hlsUnsupported');
