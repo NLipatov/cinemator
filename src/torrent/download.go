@@ -24,6 +24,7 @@ const (
 type Download struct {
 	ID                string               `json:"id"`
 	Magnet            string               `json:"magnet"`
+	TorrentName       string               `json:"torrentName,omitempty"`
 	Title             string               `json:"title"`
 	Status            DownloadStatus       `json:"status"`
 	Size              int64                `json:"size"`

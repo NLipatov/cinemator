@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -28,10 +29,11 @@ const (
 	maxConcurrentLoginChecks = 2
 	minSessionSecret         = 32
 	sessionNonceBytes        = 32
-	sessionVersion           = "v2"
+	sessionVersion           = "v3"
 )
 
 type session struct {
+	id        string
 	expiresAt time.Time
 	renewals  int
 }
@@ -44,6 +46,9 @@ type authenticator struct {
 	signInAttempts *rate.Limiter
 	signInMu       sync.Mutex
 	signInRequests map[string]*signInRequest
+	sessionMu      sync.Mutex
+	revoked        map[string]time.Time
+	sessionStreams map[string]map[context.Context]context.CancelFunc
 }
 
 func newAuthenticator(passwordHash, sessionSecret string) (*authenticator, error) {
@@ -66,6 +71,8 @@ func newAuthenticator(passwordHash, sessionSecret string) (*authenticator, error
 			signInRequestBurst,
 		),
 		signInRequests: make(map[string]*signInRequest),
+		revoked:        make(map[string]time.Time),
+		sessionStreams: make(map[string]map[context.Context]context.CancelFunc),
 	}, nil
 }
 
@@ -75,10 +82,12 @@ func (s *Server) requireAuthentication(next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		started := time.Now()
 		if current := s.auth.sessionFromRequest(r); current != nil {
 			if r.URL.Path != "/api/auth/logout" && current.renewals < maxSessionRenewals && time.Until(current.expiresAt) <= sessionTTL/3 {
 				cookie, err := s.auth.createSession(session{
-					expiresAt: time.Now().Add(sessionTTL),
+					id:        current.id,
+					expiresAt: started.Add(sessionTTL),
 					renewals:  current.renewals + 1,
 				})
 				if err != nil {
@@ -86,6 +95,16 @@ func (s *Server) requireAuthentication(next http.Handler) http.Handler {
 					return
 				}
 				http.SetCookie(w, cookie)
+				current.expiresAt = cookie.Expires
+			}
+			if r.URL.Path == "/api/downloads/events" {
+				ctx, cancel := s.auth.watchSession(r.Context(), current)
+				defer cancel()
+				if ctx.Err() != nil {
+					http.Error(w, "authentication required", http.StatusUnauthorized)
+					return
+				}
+				r = r.WithContext(ctx)
 			}
 			next.ServeHTTP(w, r)
 			return
@@ -185,6 +204,9 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if current := s.auth.sessionFromRequest(r); current != nil {
+		s.auth.revokeSession(current.id)
+	}
 	http.SetCookie(w, sessionCookie("", time.Unix(1, 0), -1))
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
@@ -200,11 +222,16 @@ func (a *authenticator) createSession(s session) (*http.Cookie, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
+	tokenNonce := base64.RawURLEncoding.EncodeToString(nonce)
+	if s.id == "" {
+		s.id = tokenNonce
+	}
 	payload := strings.Join([]string{
 		sessionVersion,
 		strconv.FormatInt(expiresAt.Unix(), 10),
-		base64.RawURLEncoding.EncodeToString(nonce),
+		tokenNonce,
 		strconv.Itoa(s.renewals),
+		s.id,
 	}, ".")
 	signature := base64.RawURLEncoding.EncodeToString(a.sign(payload))
 	return sessionCookie(payload+"."+signature, expiresAt, maxAge), nil
@@ -220,7 +247,7 @@ func (a *authenticator) sessionFromRequest(r *http.Request) *session {
 	switch {
 	case len(parts) == 4 && parts[0] == "v1":
 		// Legacy sessions remain usable, but cannot acquire a new renewal budget.
-	case len(parts) == 5 && parts[0] == sessionVersion:
+	case len(parts) == 5 && parts[0] == "v2", len(parts) == 6 && parts[0] == sessionVersion:
 		renewals, err = strconv.Atoi(parts[3])
 		if err != nil || renewals < 0 || renewals > maxSessionRenewals {
 			return nil
@@ -249,7 +276,62 @@ func (a *authenticator) sessionFromRequest(r *http.Request) *session {
 	if !expiresAt.After(time.Now()) {
 		return nil
 	}
-	return &session{expiresAt: expiresAt, renewals: renewals}
+	id := parts[2]
+	if parts[0] == sessionVersion {
+		id = parts[4]
+		decoded, err := base64.RawURLEncoding.DecodeString(id)
+		if err != nil || len(decoded) != sessionNonceBytes {
+			return nil
+		}
+	}
+	a.sessionMu.Lock()
+	revoked := time.Now().Before(a.revoked[id])
+	a.sessionMu.Unlock()
+	if revoked {
+		return nil
+	}
+	return &session{id: id, expiresAt: expiresAt, renewals: renewals}
+}
+
+func (a *authenticator) watchSession(parent context.Context, s *session) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithDeadline(parent, s.expiresAt)
+	a.sessionMu.Lock()
+	if time.Now().Before(a.revoked[s.id]) {
+		a.sessionMu.Unlock()
+		cancel()
+		return ctx, cancel
+	}
+	if a.sessionStreams[s.id] == nil {
+		a.sessionStreams[s.id] = make(map[context.Context]context.CancelFunc)
+	}
+	a.sessionStreams[s.id][ctx] = cancel
+	a.sessionMu.Unlock()
+	return ctx, func() {
+		cancel()
+		a.sessionMu.Lock()
+		streams := a.sessionStreams[s.id]
+		delete(streams, ctx)
+		if len(streams) == 0 {
+			delete(a.sessionStreams, s.id)
+		}
+		a.sessionMu.Unlock()
+	}
+}
+
+func (a *authenticator) revokeSession(id string) {
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+	now := time.Now()
+	for id, expiresAt := range a.revoked {
+		if !now.Before(expiresAt) {
+			delete(a.revoked, id)
+		}
+	}
+	// Any renewal already in flight started before this logout.
+	a.revoked[id] = now.Add(sessionTTL)
+	for _, cancel := range a.sessionStreams[id] {
+		cancel()
+	}
 }
 
 func (a *authenticator) sign(payload string) []byte {

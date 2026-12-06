@@ -265,7 +265,10 @@ func (a *authenticator) approveSignInRequest(approvalToken string, approvingSess
 		select {
 		case <-request.approved:
 		default:
-			request.session = approvingSession
+			request.session = session{
+				expiresAt: approvingSession.expiresAt,
+				renewals:  approvingSession.renewals,
+			}
 			close(request.approved)
 		}
 		return true

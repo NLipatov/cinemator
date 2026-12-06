@@ -24,7 +24,7 @@ func TestListDownloadsPreparationProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := strings.Repeat("a", 40)
-	if _, err := store.upsert(t.Context(), id, "magnet:?xt=urn:btih:"+id, []FileInfo{
+	if _, err := store.upsert(t.Context(), id, "magnet:?xt=urn:btih:"+id, "", []FileInfo{
 		{Index: 0, Name: "first.mkv", Size: 100}, {Index: 1, Name: "second.mkv", Size: 200},
 	}); err != nil {
 		t.Fatal(err)
@@ -93,7 +93,7 @@ func TestDownloadProgressOmitsDiskUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := strings.Repeat("b", 40)
-	if _, err := store.upsert(t.Context(), id, "magnet:?xt=urn:btih:"+id, []FileInfo{{Index: 0, Name: "movie.mkv", Size: 100}}); err != nil {
+	if _, err := store.upsert(t.Context(), id, "magnet:?xt=urn:btih:"+id, "", []FileInfo{{Index: 0, Name: "movie.mkv", Size: 100}}); err != nil {
 		t.Fatal(err)
 	}
 	m := &Manager{downloads: store, cfg: config.Config{HLSPath: filepath.Join(root, "hls")}}
@@ -146,7 +146,7 @@ func TestListDownloadsUsesTorrentFileCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.upsert(t.Context(), id, "magnet:?xt=urn:btih:"+id, []FileInfo{{Index: 0, Name: "movie.mkv", Size: int64(len(payload))}}); err != nil {
+	if _, err := store.upsert(t.Context(), id, "magnet:?xt=urn:btih:"+id, "", []FileInfo{{Index: 0, Name: "movie.mkv", Size: int64(len(payload))}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.beginPreparation(t.Context(), id, 0); err != nil {

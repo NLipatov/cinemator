@@ -92,6 +92,49 @@ test('card progress recovers after missing totals, a failed refresh, and removal
   await expect(bar).toHaveJSProperty('value', 0);
 });
 
+test('a progress refresh leaves unchanged cards and their open menus untouched', async ({ page }) => {
+  const now = new Date('2026-01-01T00:00:00Z');
+  await page.clock.setFixedTime(now);
+  const active = preparingDownload('active', 20);
+  const ready = {
+    ...preparingDownload('ready', 100),
+    status: 'ready',
+    expiresAt: '2026-01-01T00:10:00Z',
+    progress: undefined,
+  };
+  await openDownloads(page, route => route.fulfill({ json: [ready, active] }));
+  const readyRow = page.locator('.download-row[data-id="ready"]');
+  const readyMenu = readyRow.locator('.download-options');
+  await readyRow.locator('.download-more').click();
+  await expect(readyMenu).toBeVisible();
+  await expect(readyMenu.locator('[data-action="restart"]')).toBeFocused();
+  await expect(readyRow.locator('.download-expiry')).toHaveText('Deletes in 10m');
+
+  await page.locator('#downloadsList').evaluate(list => {
+    window.downloadMutations = [];
+    new MutationObserver(records => {
+      for (const record of records) {
+        window.downloadMutations.push({
+          row: record.target.closest('.download-row')?.dataset.id,
+          attribute: record.attributeName,
+        });
+      }
+    }).observe(list, { childList: true, attributes: true, subtree: true });
+  });
+  active.progress.downloadedBytes = 40;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.locator('.download-row[data-id="active"] progress')).toHaveJSProperty('value', 0.4);
+  const mutations = await page.evaluate(() => window.downloadMutations);
+  expect(mutations).toEqual(expect.arrayContaining([{ row: 'active', attribute: 'value' }]));
+  expect(mutations.every(mutation => mutation.row === 'active')).toBe(true);
+  await expect(readyMenu.locator('[data-action="restart"]')).toBeFocused();
+
+  await page.clock.setFixedTime(new Date(now.getTime() + 60000));
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(readyRow.locator('.download-expiry')).toHaveText('Deletes in 9m');
+  await expect(readyMenu.locator('[data-action="restart"]')).toBeFocused();
+});
+
 test('opening and closing a preparing video moves only its own progress bar', async ({ page }) => {
   const downloads = [preparingDownload('selected', 99), preparingDownload('other', 20)];
   await openDownloads(page, route => route.fulfill({ json: downloads }));

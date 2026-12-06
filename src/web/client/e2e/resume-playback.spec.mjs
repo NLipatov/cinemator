@@ -73,6 +73,28 @@ for (const source of ["HLS", "native"]) {
   });
 }
 
+test("native playback on a clipped playlist saves and retries on the original timeline", async ({ page }) => {
+  const row = await openPlayer(page, { source: "native", nativeOffset: 40 });
+  await seedPosition(page, { fileIndex: 4, time: 42 });
+  const preparation = () => page.waitForRequest(request =>
+    request.method() === "GET" && new URL(request.url()).pathname === "/api/hls/prepare");
+  const first = preparation();
+  await row.locator(".download-open").click();
+  const params = new URL((await first).url()).searchParams;
+  expect(params.get("native")).toMatch(/^[a-f0-9]{16}$/);
+  expect(params.get("resume")).toBe("42");
+  const video = page.locator("#video");
+  await expect.poll(() => video.evaluate(element => element.currentTime)).toBe(2);
+
+  await seek(page, 8);
+  await expect.poll(() => savedPosition(page)).toMatchObject({ fileIndex: 4, time: 48 });
+  await video.dispatchEvent("error");
+  const retry = preparation();
+  await page.locator("#play").click();
+  expect(new URL((await retry).url()).searchParams.get("resume")).toBe("48");
+  await expect.poll(() => video.evaluate(element => element.currentTime)).toBe(8);
+});
+
 test("saves media events with throttling and flushes on pause, pagehide and video replacement", async ({
   page,
 }) => {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"cinemator/media"
+
+	"github.com/anacrolix/torrent/metainfo"
 )
 
 const (
@@ -42,7 +45,7 @@ func newDownloadStore(downloadRoot string) (*downloadStore, error) {
 	return &downloadStore{root: downloadRoot}, nil
 }
 
-func (s *downloadStore) upsert(ctx context.Context, id, magnet string, files []FileInfo) (Download, error) {
+func (s *downloadStore) upsert(ctx context.Context, id, magnet, torrentName string, files []FileInfo) (Download, error) {
 	if err := ctx.Err(); err != nil {
 		return Download{}, err
 	}
@@ -68,9 +71,12 @@ func (s *downloadStore) upsert(ctx context.Context, id, magnet string, files []F
 	}
 
 	download.Magnet = magnet
+	if name := strings.TrimSpace(torrentName); name != "" && name != metainfo.NoName {
+		download.TorrentName = name
+	}
 	download.Files = cloneFiles(files)
 	download.Size = totalFileSize(files)
-	download.Title = downloadTitle(files, id)
+	download.Title = downloadTitle(download)
 	download.UpdatedAt = now
 	download.LastAccessedAt = now
 	if !download.ExpiresAt.IsZero() && download.ExpiresAt.Before(now) {
@@ -578,6 +584,11 @@ func (s *downloadStore) readLocked(id string) (Download, error) {
 	if download.ID == "" {
 		download.ID = id
 	}
+	// Older records used the largest file's name for every download.
+	if download.Title == "" || (download.TorrentName == "" && len(download.Files) > 1 &&
+		download.Title == largestFileTitle(download.Files, download.ID)) {
+		download.Title = downloadTitle(download)
+	}
 	if download.Status == "" {
 		download.Status = DownloadStatusAwaitingSelection
 	}
@@ -720,9 +731,43 @@ func totalFileSize(files []FileInfo) int64 {
 	return total
 }
 
-func downloadTitle(files []FileInfo, id string) string {
+func downloadTitle(download Download) string {
+	videoCount := 0
+	var commonDir string
+	for _, file := range download.Files {
+		if !isVideoFile(file.Name) {
+			continue
+		}
+		dir := path.Dir(file.Name)
+		if videoCount == 0 {
+			commonDir = dir
+		} else {
+			for commonDir != "." && commonDir != "/" && commonDir != dir && !strings.HasPrefix(dir, commonDir+"/") {
+				commonDir = path.Dir(commonDir)
+			}
+		}
+		videoCount++
+	}
+	if videoCount < 2 {
+		return largestFileTitle(download.Files, download.ID)
+	}
+	if download.TorrentName != "" {
+		return download.TorrentName
+	}
+	if spec, _, err := parseMagnet(download.Magnet); err == nil {
+		if name := strings.TrimSpace(spec.DisplayName); name != "" && name != metainfo.NoName {
+			return name
+		}
+	}
+	if commonDir != "." && commonDir != "/" {
+		return path.Base(commonDir)
+	}
+	return fallbackDownloadTitle(download.ID)
+}
+
+func largestFileTitle(files []FileInfo, id string) string {
 	if len(files) == 0 {
-		return "Torrent " + id[:8]
+		return fallbackDownloadTitle(id)
 	}
 	best := files[0]
 	for _, file := range files[1:] {
@@ -732,9 +777,13 @@ func downloadTitle(files []FileInfo, id string) string {
 	}
 	name := filepath.Base(best.Name)
 	if name == "." || name == string(filepath.Separator) || name == "" {
-		return "Torrent " + id[:8]
+		return fallbackDownloadTitle(id)
 	}
 	return name
+}
+
+func fallbackDownloadTitle(id string) string {
+	return "Torrent " + id[:min(len(id), 8)]
 }
 
 func hasFileIndex(files []FileInfo, index int) bool {
