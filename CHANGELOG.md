@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.19.0](https://github.com/NLipatov/cinemator/compare/0.18.0...0.19.0) (2026-12-06)
+
+
+### Features
+
+* **web:** remember subtitle selection per download ([#71](https://github.com/NLipatov/cinemator/issues/71)) ([53d5925](https://github.com/NLipatov/cinemator/commit/53d59252bf180339022dd2ff48dc848a1636ab81))
+* **web:** stream download catalog updates over SSE ([#72](https://github.com/NLipatov/cinemator/issues/72)) ([5664895](https://github.com/NLipatov/cinemator/commit/56648956aac4585062305288d0c5b566c53438ea))
+
+
+### Bug Fixes
+
+* **web:** keep download progress bars inside cards ([#69](https://github.com/NLipatov/cinemator/issues/69)) ([a7a2ab7](https://github.com/NLipatov/cinemator/commit/a7a2ab79774b9bb286a8fc7d5a79323174204817))
+
 ## [0.18.0](https://github.com/NLipatov/cinemator/compare/0.17.0...0.18.0) (2026-11-13)
 
 
