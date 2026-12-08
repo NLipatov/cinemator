@@ -176,7 +176,7 @@ func TestAuthenticationFlowProtectsApplication(t *testing.T) {
 	})
 
 	t.Run("expired session is rejected", func(t *testing.T) {
-		expired := signedSessionCookieForTest("v1", time.Now().Add(-time.Minute), "")
+		expired := signedSessionCookieForTest(time.Now().Add(-time.Minute), "0")
 		rec := serveRequest(handler, httptest.NewRequest(http.MethodGet, "/api/downloads", nil), expired)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
