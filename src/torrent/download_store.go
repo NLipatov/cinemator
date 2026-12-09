@@ -445,7 +445,10 @@ func (s *downloadStore) payloadDisposable(ctx context.Context, id string) (bool,
 	if err != nil {
 		return false, err
 	}
-	return download.Status == DownloadStatusReady || download.Status == DownloadStatusFailed, nil
+	// Removing the selected preparation leaves no work to resume. A reference
+	// held by a sibling or a probe can postpone cleanup until its final release.
+	return download.Status == DownloadStatusReady || download.Status == DownloadStatusFailed ||
+		download.Status == DownloadStatusAwaitingSelection && len(download.DeletedFileIndices) > 0, nil
 }
 
 func (s *downloadStore) delete(ctx context.Context, id string) error {

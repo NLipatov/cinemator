@@ -326,10 +326,19 @@ func (m *Manager) GetMediaInfo(ctx context.Context, magnet string, fileIndex int
 		return media.MediaInfo{}, err
 	}
 	defer m.releaseTorrent(hash, t)
+	// Acquiring the source can wait for deletion or another torrent operation.
+	if err := m.downloads.checkFileDeleted(ctx, hash, fileIndex); err != nil {
+		return media.MediaInfo{}, err
+	}
 	select {
 	case <-t.GotInfo():
 	case <-ctx.Done():
 		return media.MediaInfo{}, ctx.Err()
+	}
+	// Metadata acquisition can also outlive deletion. Do not request file data
+	// for a selection that was removed while we were waiting for peers.
+	if err := m.downloads.checkFileDeleted(ctx, hash, fileIndex); err != nil {
+		return media.MediaInfo{}, err
 	}
 	files := t.Files()
 	if fileIndex < 0 || fileIndex >= len(files) {
@@ -685,7 +694,7 @@ func (m *Manager) DeleteDownloadFile(ctx context.Context, id string, fileIndex i
 		return err
 	}
 	m.notifyDownloadsChanged()
-	return nil
+	return waitForDone(ctx, m.cleanupTransientPayload(id, nil))
 }
 
 func (m *Manager) touchDownload(ctx context.Context, id string) {

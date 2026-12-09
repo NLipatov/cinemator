@@ -13,6 +13,8 @@ import (
 
 	"cinemator/config"
 	torrentlib "github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/bencode"
+	"github.com/anacrolix/torrent/metainfo"
 )
 
 func TestDeleteDownloadFilePreservesOtherVideos(t *testing.T) {
@@ -33,7 +35,12 @@ func TestDeleteDownloadFilePreservesOtherVideos(t *testing.T) {
 			if err := store.finishPreparation(ctx, id, selected, time.Now()); err != nil {
 				t.Fatal(err)
 			}
-			m := &Manager{downloads: store, cfg: config.Config{HLSPath: filepath.Join(root, "hls")}, active: make(map[streamKey]*streamInfo), events: newDownloadEventBroadcaster()}
+			client, err := torrentlib.NewClient(torrentlib.TestingConfig(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			m := &Manager{client: client, downloads: store, cfg: config.Config{HLSPath: filepath.Join(root, "hls")}, active: make(map[streamKey]*streamInfo), events: newDownloadEventBroadcaster()}
 			for _, index := range []int{1, 10} {
 				for _, subtitle := range []int{-1, 0} {
 					key := streamKey{InfoHash: id, Index: index, Audio: -1, Subtitle: subtitle}
@@ -128,6 +135,10 @@ func TestDeleteDownloadFileCancelsPreparationAndDeletesLastFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := &Manager{client: client, downloads: store, cfg: config.Config{HLSPath: filepath.Join(root, "hls")}, active: make(map[streamKey]*streamInfo)}
+	payload := filepath.Join(store.downloadDir(id), "one.mkv")
+	if err := os.WriteFile(payload, []byte("partial video"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	m.launchPreparation(magnet, id, 0)
 	key := streamKey{InfoHash: id, Index: 0, Audio: -1, Subtitle: -1}
 	m.mu.Lock()
@@ -151,11 +162,200 @@ func TestDeleteDownloadFileCancelsPreparationAndDeletesLastFile(t *testing.T) {
 	if err != nil || len(downloads) != 1 || len(downloads[0].Files) != 1 || downloads[0].Files[0].Index != 4 {
 		t.Fatalf("downloads = %+v, %v", downloads, err)
 	}
+	if _, err := os.Stat(payload); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted preparation left its payload on disk: %v", err)
+	}
 	if err := m.DeleteDownloadFile(ctx, id, 4); err != nil {
 		t.Fatal(err)
 	}
 	downloads, err = m.ListDownloads(ctx, false)
 	if err != nil || len(downloads) != 0 {
 		t.Fatalf("last file left empty download: %+v, %v", downloads, err)
+	}
+}
+
+func TestDeleteDownloadFileDefersPayloadCleanupWhileInUse(t *testing.T) {
+	for _, holder := range []string{"probe", "queued sibling", "preparing sibling"} {
+		t.Run(holder, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			store, err := newDownloadStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err := torrentlib.NewClient(torrentlib.TestingConfig(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			id := strings.Repeat("c", 40)
+			magnet := "magnet:?xt=urn:btih:" + id
+			if _, err := store.upsert(ctx, id, magnet, "", []FileInfo{{Index: 0, Name: "one.mkv"}, {Index: 1, Name: "two.mkv"}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.beginPreparation(ctx, id, 0); err != nil {
+				t.Fatal(err)
+			}
+			payload := filepath.Join(store.downloadDir(id), "one.mkv")
+			if err := os.WriteFile(payload, []byte("partial video"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			m := &Manager{client: client, downloads: store, cfg: config.Config{HLSPath: t.TempDir()}, active: make(map[streamKey]*streamInfo)}
+			source, _, err := m.retainTorrent(ctx, magnet)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := streamKey{InfoHash: id, Index: 0, Audio: -1, Subtitle: -1}
+			m.active[key] = &streamInfo{torrent: source, paths: key.paths(m.cfg.HLSPath)}
+			siblingKey := streamKey{InfoHash: id, Index: 1, Audio: -1, Subtitle: -1}
+			if holder == "queued sibling" {
+				m.active[siblingKey] = &streamInfo{paths: siblingKey.paths(m.cfg.HLSPath)}
+			} else {
+				if _, _, err := m.retainTorrent(ctx, magnet); err != nil {
+					t.Fatal(err)
+				}
+				if holder == "preparing sibling" {
+					if _, err := store.beginPreparation(ctx, id, 1); err != nil {
+						t.Fatal(err)
+					}
+					m.active[siblingKey] = &streamInfo{torrent: source, paths: siblingKey.paths(m.cfg.HLSPath)}
+				}
+			}
+			if err := m.DeleteDownloadFile(ctx, id, 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(payload); err != nil {
+				t.Fatalf("removed in-use payload: %v", err)
+			}
+			if _, exists := client.Torrent(metainfo.NewHashFromHex(id)); !exists {
+				t.Fatal("dropped in-use torrent")
+			}
+			downloads, err := m.ListDownloads(ctx, false)
+			if err != nil || len(downloads) != 1 || len(downloads[0].Files) != 1 {
+				t.Fatalf("downloads=%v, %v", downloads, err)
+			}
+			if holder == "preparing sibling" {
+				if downloads[0].Status != DownloadStatusPreparing || downloads[0].SelectedFileIndex == nil || *downloads[0].SelectedFileIndex != 1 {
+					t.Fatalf("sibling preparation changed: %+v", downloads[0])
+				}
+				if err := store.failPreparation(ctx, id, 1, errors.New("stopped")); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.cleanup(ctx, siblingKey); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if holder == "queued sibling" {
+					if _, _, err := m.retainTorrent(ctx, magnet); err != nil {
+						t.Fatal(err)
+					}
+					m.mu.Lock()
+					delete(m.active, siblingKey)
+					m.mu.Unlock()
+				}
+				if err := waitForDone(ctx, m.releaseTorrent(id, source)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := os.Stat(payload); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("payload remains after final release: %v", err)
+			}
+			if _, err := os.Stat(store.metadataPath(id)); err != nil {
+				t.Fatalf("download metadata removed: %v", err)
+			}
+		})
+	}
+}
+
+func TestGetMediaInfoRejectsFileDeletedWhileWaiting(t *testing.T) {
+	for _, waitingFor := range []string{"torrent operation", "metadata"} {
+		t.Run(waitingFor, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			store, err := newDownloadStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err := torrentlib.NewClient(torrentlib.TestingConfig(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			infoBytes, err := bencode.Marshal(metainfo.Info{Name: "one.mkv", Length: 1, PieceLength: 1, Pieces: make([]byte, 20)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta := metainfo.MetaInfo{InfoBytes: infoBytes}
+			id := meta.HashInfoBytes().HexString()
+			magnet := "magnet:?xt=urn:btih:" + id
+			if _, err := store.upsert(ctx, id, magnet, "", []FileInfo{{Index: 0, Name: "one.mkv"}, {Index: 1, Name: "two.mkv"}}); err != nil {
+				t.Fatal(err)
+			}
+			sources, err := newRangeServer()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sources.srv.Close()
+			m := &Manager{sources: sources, client: client, downloads: store, cfg: config.Config{HLSPath: t.TempDir()}, active: make(map[streamKey]*streamInfo), events: newDownloadEventBroadcaster()}
+			var operation chan struct{}
+			if waitingFor == "torrent operation" {
+				operation, err = m.reserveTorrentOperation(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer m.finishTorrentOperation(id, operation)
+			}
+			observed := &doneObservedContext{Context: ctx, requested: make(chan struct{})}
+			result := make(chan error, 1)
+			go func() { _, err := m.GetMediaInfo(observed, magnet, 0); result <- err }()
+			select {
+			case <-observed.requested:
+			case <-ctx.Done():
+				t.Fatal("media request did not wait")
+			}
+			events := m.SubscribeDownloadEvents(ctx)
+			deleted := make(chan error, 1)
+			go func() { deleted <- m.DeleteDownloadFile(ctx, id, 0) }()
+			// The catalog notification occurs after persisting the tombstone. Cleanup
+			// may still be waiting for the same torrent operation as the media request.
+			select {
+			case <-events:
+			case <-ctx.Done():
+				t.Fatal("deletion did not update metadata")
+			}
+			if waitingFor == "torrent operation" {
+				m.finishTorrentOperation(id, operation)
+			}
+			select {
+			case err := <-deleted:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("deletion did not finish")
+			}
+			if waitingFor == "metadata" {
+				if _, _, err := client.AddTorrentSpec(torrentlib.TorrentSpecFromMetaInfo(&meta)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case err := <-result:
+				if !errors.Is(err, ErrDownloadFileNotFound) {
+					t.Fatalf("GetMediaInfo()=%v, want deleted file error", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("GetMediaInfo continued waiting after deletion")
+			}
+			m.mu.Lock()
+			refs := m.torrents[id]
+			m.mu.Unlock()
+			if refs != 0 {
+				t.Fatalf("deleted file retained torrent: %d", refs)
+			}
+			if err := waitForDone(ctx, m.cleanupTransientPayload(id, nil)); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
