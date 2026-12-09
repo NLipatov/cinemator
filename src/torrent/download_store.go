@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -74,8 +75,10 @@ func (s *downloadStore) upsert(ctx context.Context, id, magnet, torrentName stri
 	if name := strings.TrimSpace(torrentName); name != "" && name != metainfo.NoName {
 		download.TorrentName = name
 	}
-	download.Files = cloneFiles(files)
-	download.Size = totalFileSize(files)
+	download.Files = slices.DeleteFunc(cloneFiles(files), func(file FileInfo) bool {
+		return slices.Contains(download.DeletedFileIndices, file.Index)
+	})
+	download.Size = totalFileSize(download.Files)
 	download.Title = downloadTitle(download)
 	download.UpdatedAt = now
 	download.LastAccessedAt = now
@@ -461,6 +464,56 @@ func (s *downloadStore) delete(ctx context.Context, id string) error {
 		return err
 	}
 	return nil
+}
+
+func (s *downloadStore) checkFileDeleted(ctx context.Context, id string, fileIndex int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	download, err := s.readLocked(id)
+	if errors.Is(err, ErrDownloadNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if slices.Contains(download.DeletedFileIndices, fileIndex) {
+		return ErrDownloadFileNotFound
+	}
+	return nil
+}
+
+// deleteFile keeps a tombstone so refreshing torrent metadata cannot restore it.
+func (s *downloadStore) deleteFile(ctx context.Context, id string, fileIndex int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	download, err := s.readLocked(id)
+	if err != nil {
+		return err
+	}
+	if !hasFileIndex(download.Files, fileIndex) {
+		return ErrDownloadFileNotFound
+	}
+	download.Files = slices.DeleteFunc(download.Files, func(file FileInfo) bool { return file.Index == fileIndex })
+	download.DeletedFileIndices = append(download.DeletedFileIndices, fileIndex)
+	download.Size = totalFileSize(download.Files)
+	download.Title = downloadTitle(download)
+	if download.SelectedFileIndex != nil && *download.SelectedFileIndex == fileIndex {
+		download.SelectedFileIndex = nil
+		download.Status = DownloadStatusAwaitingSelection
+		download.ReadyAt = time.Time{}
+		download.PreparationErr = ""
+	}
+	download.UpdatedAt = time.Now().UTC()
+	if err := os.Remove(s.mediaInfoPath(id, fileIndex)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return s.writeLocked(download)
 }
 
 func (s *downloadStore) deletePayload(ctx context.Context, id string) error {

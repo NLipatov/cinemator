@@ -303,6 +303,25 @@ func (s *Server) handleDownloadAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 3 && parts[1] == "files" {
+		if r.Method != http.MethodDelete {
+			w.Header().Set("Allow", http.MethodDelete)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		index, err := strconv.Atoi(parts[2])
+		if err != nil || index < 0 {
+			http.Error(w, "bad file index", http.StatusBadRequest)
+			return
+		}
+		if err := s.mgr.DeleteDownloadFile(r.Context(), id, index); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
 	if len(parts) == 2 && parts[1] == "extend" {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -461,6 +480,8 @@ func writeAPIError(w http.ResponseWriter, err error) {
 		status, code = http.StatusBadRequest, "bad_download_id"
 	case errors.Is(err, torrent.ErrDownloadNotFound):
 		status, code = http.StatusNotFound, "download_not_found"
+	case errors.Is(err, torrent.ErrDownloadFileNotFound):
+		status, code = http.StatusNotFound, "download_file_not_found"
 	case errors.Is(err, torrent.ErrDownloadNotReady):
 		status, code = http.StatusConflict, "download_not_ready"
 	case errors.Is(err, media.ErrSubtitleTrackEmpty):

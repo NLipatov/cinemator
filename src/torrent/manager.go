@@ -92,9 +92,10 @@ func (m *Manager) GetTorrentFiles(ctx context.Context, magnet string) ([]FileInf
 	for i, f := range files {
 		result[i] = FileInfo{Index: i, Name: f.DisplayPath(), Size: f.Length()}
 	}
-	if _, err := m.downloads.upsert(ctx, hash, magnet, t.Info().BestName(), result); err != nil {
+	if download, err := m.downloads.upsert(ctx, hash, magnet, t.Info().BestName(), result); err != nil {
 		log.Printf("GetTorrentFiles: failed to write download metadata: %v", err)
 	} else {
+		result = download.Files
 		m.notifyDownloadsChanged()
 		if fileIndex, ok := defaultPreparationFile(result); ok {
 			if err := m.StartHLSPreparation(context.Background(), magnet, fileIndex); err != nil {
@@ -310,6 +311,9 @@ func (m *Manager) GetMediaInfo(ctx context.Context, magnet string, fileIndex int
 	if err != nil {
 		return media.MediaInfo{}, err
 	}
+	if err := m.downloads.checkFileDeleted(ctx, hash, fileIndex); err != nil {
+		return media.MediaInfo{}, err
+	}
 	if info, cached, cacheErr := m.downloads.loadMediaInfo(ctx, hash, fileIndex); cacheErr != nil {
 		log.Printf("GetMediaInfo: failed to read cached media info: %v", cacheErr)
 	} else if cached {
@@ -441,6 +445,10 @@ func (m *Manager) startStream(ctx context.Context, magnet string, key streamKey)
 		operationDone := m.reserveStreamOperationLocked(key)
 		m.mu.Unlock()
 
+		if err := m.downloads.checkFileDeleted(ctx, key.InfoHash, key.Index); err != nil {
+			m.finishStreamOperation(key, operationDone)
+			return nil, err
+		}
 		if err := resetStreamOutput(paths); err != nil {
 			m.finishStreamOperation(key, operationDone)
 			return nil, fmt.Errorf("reset stream output %s: %w", paths.outDir, err)
@@ -609,6 +617,10 @@ func (m *Manager) DeleteDownload(ctx context.Context, id string) error {
 	}
 	defer m.finishDownloadDeletion(id, deletionDone)
 
+	return m.deleteDownload(ctx, id)
+}
+
+func (m *Manager) deleteDownload(ctx context.Context, id string) error {
 	keys := m.streamKeysForDownload(id)
 	for _, key := range keys {
 		if err := m.cleanup(ctx, key); err != nil {
@@ -622,10 +634,54 @@ func (m *Manager) DeleteDownload(ctx context.Context, id string) error {
 		return err
 	}
 
-	if err := m.removeDownloadHlsDirs(id); err != nil {
+	if err := m.removeHlsDirs(id + "_"); err != nil {
 		return err
 	}
 	if err := m.downloads.delete(ctx, id); err != nil {
+		return err
+	}
+	m.notifyDownloadsChanged()
+	return nil
+}
+
+// DeleteDownloadFile removes all renditions of one file while keeping sibling streams.
+func (m *Manager) DeleteDownloadFile(ctx context.Context, id string, fileIndex int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	id, err := cleanInfoHash(id)
+	if err != nil {
+		return err
+	}
+	done, err := m.reserveDownloadDeletion(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer m.finishDownloadDeletion(id, done)
+	m.downloads.mu.Lock()
+	download, err := m.downloads.readLocked(id)
+	m.downloads.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !hasFileIndex(download.Files, fileIndex) {
+		return ErrDownloadFileNotFound
+	}
+	if len(download.Files) == 1 {
+		return m.deleteDownload(ctx, id)
+	}
+	for _, key := range m.streamKeysForDownload(id) {
+		if key.Index == fileIndex {
+			if err := m.cleanup(ctx, key); err != nil {
+				return err
+			}
+		}
+	}
+	// The trailing separator prevents file 1 from matching file 10.
+	if err := m.removeHlsDirs(fmt.Sprintf("%s_%d_", id, fileIndex)); err != nil {
+		return err
+	}
+	if err := m.downloads.deleteFile(ctx, id, fileIndex); err != nil {
 		return err
 	}
 	m.notifyDownloadsChanged()
@@ -695,7 +751,7 @@ func (m *Manager) cleanupExpiredDownloads(ctx context.Context) {
 	}
 }
 
-func (m *Manager) removeDownloadHlsDirs(id string) error {
+func (m *Manager) removeHlsDirs(prefix string) error {
 	entries, err := os.ReadDir(m.cfg.HLSPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -703,7 +759,6 @@ func (m *Manager) removeDownloadHlsDirs(id string) error {
 		}
 		return err
 	}
-	prefix := id + "_"
 	for _, entry := range entries {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
 			continue

@@ -8,6 +8,8 @@ Adding a torrent with one video starts HLS preparation immediately. Torrents wit
 
 The torrent payload is temporary build input. Cinemator removes it after HLS preparation succeeds or fails. A completed HLS rendition is the retained media artifact: it remains available for seven days from completion, can be extended from the downloads list, and is removed only when it expires or is explicitly deleted. Cinemator does not impose an HLS size limit; available host storage is the operational limit.
 
+For downloads with multiple videos, open the video list and use the trash button beside a filename to delete that video. This stops its preparation and removes all its HLS renditions while keeping the other videos and their playback. Deleted files stay excluded when torrent metadata is refreshed or the server restarts. To restore them, delete the download and add its magnet again.
+
 ---
 
 # Run it
