@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/NLipatov/cinemator/compare/0.19.0...0.20.0) (2026-12-10)
+
+
+### Features
+
+* **downloads:** allow deleting individual videos ([#74](https://github.com/NLipatov/cinemator/issues/74)) ([03f2e0c](https://github.com/NLipatov/cinemator/commit/03f2e0c674078129b15a48db98f16d9bb7b058a6))
+
 ## [0.19.0](https://github.com/NLipatov/cinemator/compare/0.18.0...0.19.0) (2026-12-06)
 
 
