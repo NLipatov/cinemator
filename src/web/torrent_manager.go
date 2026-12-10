@@ -17,5 +17,6 @@ type torrentManager interface {
 	ListDownloads(ctx context.Context, includeDiskSize bool) ([]torrent.Download, error)
 	ExtendDownload(ctx context.Context, id string, extension time.Duration) (torrent.Download, error)
 	DeleteDownload(ctx context.Context, id string) error
+	DeleteDownloadFile(ctx context.Context, id string, fileIndex int) error
 	SubscribeDownloadEvents(ctx context.Context) <-chan struct{}
 }

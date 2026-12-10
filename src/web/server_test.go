@@ -125,6 +125,10 @@ func (m fakeTorrentManager) DeleteDownload(context.Context, string) error {
 	return m.deleteErr
 }
 
+func (m fakeTorrentManager) DeleteDownloadFile(context.Context, string, int) error {
+	return m.deleteErr
+}
+
 func (m fakeTorrentManager) SubscribeDownloadEvents(ctx context.Context) <-chan struct{} {
 	if m.events != nil {
 		return m.events
@@ -164,6 +168,12 @@ func TestHandleDownloadActionStatusMapping(t *testing.T) {
 		wantStatus int
 		wantAllow  string
 	}{
+		{name: "file delete ok", method: http.MethodDelete, path: "/api/downloads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/files/4", manager: fakeTorrentManager{}, wantStatus: http.StatusNoContent},
+		{name: "missing file", method: http.MethodDelete, path: "/api/downloads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/files/99", manager: fakeTorrentManager{deleteErr: torrent.ErrDownloadFileNotFound}, wantStatus: http.StatusNotFound},
+		{name: "bad file id", method: http.MethodDelete, path: "/api/downloads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/files/4", manager: fakeTorrentManager{deleteErr: torrent.ErrBadDownloadID}, wantStatus: http.StatusBadRequest},
+		{name: "negative file index", method: http.MethodDelete, path: "/api/downloads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/files/-1", manager: fakeTorrentManager{}, wantStatus: http.StatusBadRequest},
+		{name: "malformed file index", method: http.MethodDelete, path: "/api/downloads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/files/abc", manager: fakeTorrentManager{}, wantStatus: http.StatusBadRequest},
+		{name: "unsupported file method", method: http.MethodGet, path: "/api/downloads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/files/4", manager: fakeTorrentManager{}, wantStatus: http.StatusMethodNotAllowed, wantAllow: http.MethodDelete},
 		{
 			name:       "bad delete id",
 			method:     http.MethodDelete,

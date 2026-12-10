@@ -975,6 +975,17 @@ button:disabled {
   font-weight: 400;
   text-align: start;
 }
+.video-file-row { display: flex; align-items: center; }
+.video-file-row .video-file-option { flex: 1; min-width: 0; }
+.video-file-delete {
+  flex: 0 0 2.75rem;
+  min-height: 2.75rem;
+  padding: 0.5rem;
+  color: var(--color-muted);
+  background: transparent;
+  border: 0;
+}
+.video-file-delete:hover, .video-file-delete:focus-visible { color: var(--color-error); background: var(--color-surface-soft); }
 .video-file-check { flex: 0 0 1em; visibility: hidden; }
 .video-file-name, .track-label { overflow-wrap: anywhere; min-width: 0; }
 .video-file-option[aria-checked="true"] .video-file-check { visibility: visible; }

@@ -26,6 +26,7 @@ type Manager struct {
 	torrentOps     map[string]chan struct{}    // Serializes add and drop for each torrent.
 	preparationOps map[string]chan struct{}    // Serializes preparation selection for each torrent.
 	deletions      map[string]chan struct{}    // Prevents new streams while a download is being deleted.
+	mediaRequests  map[*mediaInfoRequest]struct{}
 	sources        *rangeServer
 	downloads      *downloadStore
 	events         *downloadEventBroadcaster
@@ -92,17 +93,17 @@ func (m *Manager) GetTorrentFiles(ctx context.Context, magnet string) ([]FileInf
 	for i, f := range files {
 		result[i] = FileInfo{Index: i, Name: f.DisplayPath(), Size: f.Length()}
 	}
-	if _, err := m.downloads.upsert(ctx, hash, magnet, t.Info().BestName(), result); err != nil {
-		log.Printf("GetTorrentFiles: failed to write download metadata: %v", err)
-	} else {
-		m.notifyDownloadsChanged()
-		if fileIndex, ok := defaultPreparationFile(result); ok {
-			if err := m.StartHLSPreparation(context.Background(), magnet, fileIndex); err != nil {
-				log.Printf("GetTorrentFiles: failed to start HLS preparation: %v", err)
-			}
+	download, err := m.downloads.upsert(ctx, hash, magnet, t.Info().BestName(), result)
+	if err != nil {
+		return nil, fmt.Errorf("persist torrent metadata: %w", err)
+	}
+	m.notifyDownloadsChanged()
+	if fileIndex, ok := defaultPreparationFile(download.Files); ok {
+		if err := m.StartHLSPreparation(context.Background(), magnet, fileIndex); err != nil {
+			log.Printf("GetTorrentFiles: failed to start HLS preparation: %v", err)
 		}
 	}
-	return result, nil
+	return download.Files, nil
 }
 
 func (m *Manager) StartHLSPreparation(ctx context.Context, magnet string, fileIndex int) error {
@@ -310,6 +311,22 @@ func (m *Manager) GetMediaInfo(ctx context.Context, magnet string, fileIndex int
 	if err != nil {
 		return media.MediaInfo{}, err
 	}
+	ctx, request, err := m.registerMediaInfoRequest(ctx, hash, fileIndex)
+	if err != nil {
+		return media.MediaInfo{}, err
+	}
+	defer m.finishMediaInfoRequest(request)
+	info, err := m.getMediaInfo(ctx, magnet, hash, fileIndex)
+	if cause := context.Cause(ctx); errors.Is(cause, ErrDownloadFileNotFound) {
+		return media.MediaInfo{}, cause
+	}
+	return info, err
+}
+
+func (m *Manager) getMediaInfo(ctx context.Context, magnet, hash string, fileIndex int) (media.MediaInfo, error) {
+	if err := m.downloads.checkFileDeleted(ctx, hash, fileIndex); err != nil {
+		return media.MediaInfo{}, err
+	}
 	if info, cached, cacheErr := m.downloads.loadMediaInfo(ctx, hash, fileIndex); cacheErr != nil {
 		log.Printf("GetMediaInfo: failed to read cached media info: %v", cacheErr)
 	} else if cached {
@@ -322,10 +339,19 @@ func (m *Manager) GetMediaInfo(ctx context.Context, magnet string, fileIndex int
 		return media.MediaInfo{}, err
 	}
 	defer m.releaseTorrent(hash, t)
+	// Acquiring the source can wait for deletion or another torrent operation.
+	if err := m.downloads.checkFileDeleted(ctx, hash, fileIndex); err != nil {
+		return media.MediaInfo{}, err
+	}
 	select {
 	case <-t.GotInfo():
 	case <-ctx.Done():
 		return media.MediaInfo{}, ctx.Err()
+	}
+	// Metadata acquisition can also outlive deletion. Do not request file data
+	// for a selection that was removed while we were waiting for peers.
+	if err := m.downloads.checkFileDeleted(ctx, hash, fileIndex); err != nil {
+		return media.MediaInfo{}, err
 	}
 	files := t.Files()
 	if fileIndex < 0 || fileIndex >= len(files) {
@@ -441,6 +467,10 @@ func (m *Manager) startStream(ctx context.Context, magnet string, key streamKey)
 		operationDone := m.reserveStreamOperationLocked(key)
 		m.mu.Unlock()
 
+		if err := m.downloads.checkFileDeleted(ctx, key.InfoHash, key.Index); err != nil {
+			m.finishStreamOperation(key, operationDone)
+			return nil, err
+		}
 		if err := resetStreamOutput(paths); err != nil {
 			m.finishStreamOperation(key, operationDone)
 			return nil, fmt.Errorf("reset stream output %s: %w", paths.outDir, err)
@@ -609,6 +639,13 @@ func (m *Manager) DeleteDownload(ctx context.Context, id string) error {
 	}
 	defer m.finishDownloadDeletion(id, deletionDone)
 
+	return m.deleteDownload(ctx, id)
+}
+
+func (m *Manager) deleteDownload(ctx context.Context, id string) error {
+	if err := m.cancelMediaInfoRequests(ctx, id, -1); err != nil {
+		return err
+	}
 	keys := m.streamKeysForDownload(id)
 	for _, key := range keys {
 		if err := m.cleanup(ctx, key); err != nil {
@@ -622,7 +659,7 @@ func (m *Manager) DeleteDownload(ctx context.Context, id string) error {
 		return err
 	}
 
-	if err := m.removeDownloadHlsDirs(id); err != nil {
+	if err := m.removeHlsDirs(id + "_"); err != nil {
 		return err
 	}
 	if err := m.downloads.delete(ctx, id); err != nil {
@@ -630,6 +667,53 @@ func (m *Manager) DeleteDownload(ctx context.Context, id string) error {
 	}
 	m.notifyDownloadsChanged()
 	return nil
+}
+
+// DeleteDownloadFile removes all renditions of one file while keeping sibling streams.
+func (m *Manager) DeleteDownloadFile(ctx context.Context, id string, fileIndex int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	id, err := cleanInfoHash(id)
+	if err != nil {
+		return err
+	}
+	done, err := m.reserveDownloadDeletion(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer m.finishDownloadDeletion(id, done)
+	m.downloads.mu.Lock()
+	download, err := m.downloads.readLocked(id)
+	m.downloads.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !hasFileIndex(download.Files, fileIndex) {
+		return ErrDownloadFileNotFound
+	}
+	if len(download.Files) == 1 {
+		return m.deleteDownload(ctx, id)
+	}
+	if err := m.cancelMediaInfoRequests(ctx, id, fileIndex); err != nil {
+		return err
+	}
+	for _, key := range m.streamKeysForDownload(id) {
+		if key.Index == fileIndex {
+			if err := m.cleanup(ctx, key); err != nil {
+				return err
+			}
+		}
+	}
+	// The trailing separator prevents file 1 from matching file 10.
+	if err := m.removeHlsDirs(fmt.Sprintf("%s_%d_", id, fileIndex)); err != nil {
+		return err
+	}
+	if err := m.downloads.deleteFile(ctx, id, fileIndex, m.cfg.HLSPath); err != nil {
+		return err
+	}
+	m.notifyDownloadsChanged()
+	return waitForDone(ctx, m.cleanupTransientPayload(id, nil))
 }
 
 func (m *Manager) touchDownload(ctx context.Context, id string) {
@@ -695,7 +779,7 @@ func (m *Manager) cleanupExpiredDownloads(ctx context.Context) {
 	}
 }
 
-func (m *Manager) removeDownloadHlsDirs(id string) error {
+func (m *Manager) removeHlsDirs(prefix string) error {
 	entries, err := os.ReadDir(m.cfg.HLSPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -703,7 +787,6 @@ func (m *Manager) removeDownloadHlsDirs(id string) error {
 		}
 		return err
 	}
-	prefix := id + "_"
 	for _, entry := range entries {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
 			continue

@@ -200,6 +200,7 @@ import { t, setText, number, errorKey } from './i18n.js';
     let videoFiles = [];
     let selectedVideoIndex = null;
     let videoMenuState = null;
+    const deletingVideoFiles = new Set();
     const trackPreferences = new Map();
     function preferredTrackIndex(type, downloadID) {
       const key = `cinemator-${type}:${downloadID}`;
@@ -739,18 +740,27 @@ import { t, setText, number, errorKey } from './i18n.js';
       updateDownloadSamples(downloadCatalog);
       progressUnavailable = false;
       const current = findDownload(previousActiveID);
-      const removed = previous && (!current || previous.createdAt !== current.createdAt);
+      const removedFile = previous && current && previous.files?.some(file => file.index === selectedVideoIndex) &&
+        !current.files?.some(file => file.index === selectedVideoIndex);
+      const removed = previous && (!current || previous.createdAt !== current.createdAt || removedFile);
       const restorePlayerFocus = removed && $('playerWorkspace').contains(document.activeElement);
       if (removed) {
         closePlayer({ restoreFocus: false });
       } else if (!current) {
         activeDownloadID = downloadCatalog.find(download => download.magnet === activeMagnet)?.id || null;
       }
+      if (current && !removed && activeDownloadID === current.id) {
+        videoFiles = current.files || [];
+        updateSelectedFile();
+      }
+      if (removedFile) {
+        try { localStorage.removeItem(`cinemator-playback:${previousActiveID}`); } catch {}
+      }
       if (previousActiveID !== activeDownloadID) changedIDs?.add(activeDownloadID);
       renderDownloads(downloadCatalog, changedIDs);
       renderPreparationProgress();
       if (initial) showMsg('downloadsMsg', '');
-      if (removed) showMsg('downloadsMsg', 'downloads.deleted');
+      if (removed) showMsg('downloadsMsg', removedFile ? 'downloads.fileDeleted' : 'downloads.deleted');
       if (restorePlayerFocus) focusDownloadAt(previousIndex);
       for (const waiter of downloadUpdateWaiters) waiter();
     }
@@ -995,6 +1005,28 @@ import { t, setText, number, errorKey } from './i18n.js';
         showMsg('downloadsMsg', 'downloads.deleted');
       } catch (e) {
         showError('downloadsMsg', e, 'errors.delete');
+      }
+    }
+
+    async function deleteVideoFile(id, fileIndex) {
+      const download = findDownload(id);
+      const file = download?.files?.find(file => file.index === fileIndex);
+      const key = `${id}:${fileIndex}`;
+      if (!file || deletingVideoFiles.has(key) || !window.confirm(t('downloads.confirmDeleteFile', { title: file.name }))) return;
+      deletingVideoFiles.add(key);
+      closeVideoMenu(true);
+      showMsg('downloadsMsg', 'downloads.deletingFile', false, true);
+      try {
+        const res = await apiFetch(`/api/downloads/${encodeURIComponent(id)}/files/${fileIndex}`, { method: 'DELETE' });
+        if (!res.ok) throw await responseError(res, 'errors.deleteFile');
+        const confirmed = await waitForDownloadUpdate(() => !findDownload(id)?.files?.some(file => file.index === fileIndex));
+        if (!confirmed) throw new Error('errors.downloads');
+        showMsg('downloadsMsg', 'downloads.fileDeleted');
+      } catch (error) {
+        showError('downloadsMsg', error, 'errors.deleteFile');
+      } finally {
+        deletingVideoFiles.delete(key);
+        if (videoMenuState) renderVideoMenu();
       }
     }
 
@@ -1268,27 +1300,33 @@ import { t, setText, number, errorKey } from './i18n.js';
       if (!files.some(file => file.index === current)) current = files[0].index;
       const popup = $('videoOptions');
       const items = new Map([...popup.children].map(item => [Number(item.dataset.fileIndex), item]));
-      const focusedIndex = popup.contains(document.activeElement) ? Number(document.activeElement.dataset.fileIndex) : null;
+      const focusedIndex = popup.contains(document.activeElement) ? Number(document.activeElement.closest('[data-file-index]').dataset.fileIndex) : null;
       files.forEach((file, index) => {
-        let item = items.get(file.index);
+        let row = items.get(file.index);
         items.delete(file.index);
-        if (!item) {
-          item = document.createElement('button');
-          item.type = 'button';
-          item.className = 'video-file-option';
-          item.setAttribute('role', 'menuitemradio');
-          item.dataset.fileIndex = String(file.index);
-          item.innerHTML = '<span class="video-file-check" aria-hidden="true">✓</span><span class="video-file-name"></span>';
+        if (!row) {
+          row = document.createElement('div');
+          row.className = 'video-file-row';
+          row.setAttribute('role', 'none');
+          row.dataset.fileIndex = String(file.index);
+          row.innerHTML = '<button type="button" class="video-file-option" role="menuitemradio"><span class="video-file-check" aria-hidden="true">✓</span><span class="video-file-name"></span></button><button type="button" class="video-file-delete" role="menuitem" tabindex="-1"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg></button>';
         }
+        const item = row.querySelector('.video-file-option');
+        const remove = row.querySelector('.video-file-delete');
         updateText(item.querySelector('.video-file-name'), file.name);
         updateAttribute(item, 'aria-checked', String(file.index === current));
+        updateAttribute(remove, 'aria-label', t('downloads.deleteFile', { title: file.name }));
+        updateAttribute(remove, 'title', t('downloads.deleteFile', { title: file.name }));
+        const id = downloadID ?? activeDownloadID;
+        remove.hidden = !id;
+        remove.disabled = deletingVideoFiles.has(`${id}:${file.index}`);
         const tabIndex = file.index === current ? 0 : -1;
         if (item.tabIndex !== tabIndex) item.tabIndex = tabIndex;
-        if (popup.children[index] !== item) popup.insertBefore(item, popup.children[index] || null);
+        if (popup.children[index] !== row) popup.insertBefore(row, popup.children[index] || null);
       });
       for (const item of items.values()) item.remove();
       if (focusedIndex !== null && !popup.contains(document.activeElement)) {
-        ([...popup.children].find(item => Number(item.dataset.fileIndex) === focusedIndex) ||
+        ([...popup.children].find(item => Number(item.dataset.fileIndex) === focusedIndex)?.querySelector('.video-file-option') ||
           popup.querySelector('[aria-checked="true"]')).focus({ preventScroll: true });
       }
       positionVideoMenu();
@@ -1315,6 +1353,10 @@ import { t, setText, number, errorKey } from './i18n.js';
       if (!item || !videoMenuState) return;
       const { downloadID } = videoMenuState;
       const fileIndex = Number(item.dataset.fileIndex);
+      if (event.target.closest('.video-file-delete')) {
+        deleteVideoFile(downloadID ?? activeDownloadID, fileIndex);
+        return;
+      }
       closeVideoMenu(true);
       if (downloadID === null || downloadID === activeDownloadID && !$('playerWorkspace').hidden) {
         selectVideoFile(fileIndex);
@@ -1334,11 +1376,15 @@ import { t, setText, number, errorKey } from './i18n.js';
         closeVideoMenu(true);
       } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
         event.preventDefault();
-        const items = [...$('videoOptions').children];
-        const current = items.indexOf(document.activeElement);
+        const items = [...$('videoOptions').querySelectorAll('.video-file-option')];
+        const current = items.indexOf(document.activeElement.closest('.video-file-row')?.querySelector('.video-file-option'));
         const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
           (current + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
         items[next]?.focus();
+      } else if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+        const row = document.activeElement.closest('.video-file-row');
+        const target = row?.querySelector(event.key === 'ArrowRight' ? '.video-file-delete:not(:disabled):not([hidden])' : '.video-file-option');
+        if (target) { event.preventDefault(); target.focus(); }
       }
     });
     for (const event of ['resize', 'scroll']) window.addEventListener(event, positionVideoMenu, true);
@@ -1404,14 +1450,17 @@ import { t, setText, number, errorKey } from './i18n.js';
     function updateSelectedFile() {
       const index = videoFiles.findIndex(file => file.index === selectedVideoIndex);
       const file = videoFiles[index];
+      const navigation = $('videoNavigation');
+      const navigationFocused = navigation.contains(document.activeElement);
       $('playerTitle').textContent = downloadTitle(findDownload(activeDownloadID));
       $('selectedFile').textContent = file?.name || '';
       $('selectedFile').title = file?.name || '';
       $('videoMenuButton').hidden = videoFiles.length <= 1;
-      $('videoNavigation').hidden = videoFiles.length <= 1;
+      navigation.hidden = videoFiles.length <= 1;
       $('previousVideo').disabled = index <= 0;
       $('nextVideo').disabled = index < 0 || index >= videoFiles.length - 1;
       setText($('videoMenuLabel'), 'player.videoPosition', { index: index + 1, count: videoFiles.length });
+      if (navigation.hidden && navigationFocused) $('closePlayer').focus({ preventScroll: true });
       updateMediaSession();
     }
     function navigateVideo(direction) {
