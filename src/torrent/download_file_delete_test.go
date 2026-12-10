@@ -174,6 +174,129 @@ func TestDeleteDownloadFileCancelsPreparationAndDeletesLastFile(t *testing.T) {
 	}
 }
 
+func TestDeleteDownloadFileRetainsExpiryOnlyForReadySiblings(t *testing.T) {
+	for _, siblingState := range []string{"unprepared", "partial", "ready"} {
+		t.Run(siblingState, func(t *testing.T) {
+			ctx := t.Context()
+			store, err := newDownloadStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err := torrentlib.NewClient(torrentlib.TestingConfig(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			id := strings.Repeat("e", 40)
+			files := []FileInfo{{Index: 0, Name: "a.mkv"}, {Index: 1, Name: "b.mkv"}, {Index: 2, Name: "c.mkv"}}
+			if _, err := store.upsert(ctx, id, "magnet:?xt=urn:btih:"+id, "", files); err != nil {
+				t.Fatal(err)
+			}
+			// An elapsed deadline lets the real expiry cleanup run without a clock hook.
+			completedAt := time.Now().UTC().Add(-downloadDefaultTTL - time.Minute)
+			if err := store.finishPreparation(ctx, id, 0, completedAt); err != nil {
+				t.Fatal(err)
+			}
+			m := &Manager{client: client, downloads: store, cfg: config.Config{HLSPath: t.TempDir()}, active: make(map[streamKey]*streamInfo)}
+			for _, index := range []int{0, 1} {
+				if index == 1 && siblingState == "unprepared" {
+					continue
+				}
+				paths := (streamKey{InfoHash: id, Index: index, Audio: -1, Subtitle: -1}).paths(m.cfg.HLSPath)
+				if err := resetStreamOutput(paths); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(paths.masterPlaylist, []byte("#EXTM3U\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if index == 0 || siblingState == "ready" {
+					if err := markStreamOutputReady(paths); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := m.DeleteDownloadFile(ctx, id, 0); err != nil {
+				t.Fatal(err)
+			}
+			downloads, err := m.ListDownloads(ctx, false)
+			if err != nil || len(downloads) != 1 || !reflect.DeepEqual(downloads[0].Files, files[1:]) {
+				t.Fatalf("remaining downloads = %+v, %v", downloads, err)
+			}
+			if siblingState == "ready" {
+				if !downloads[0].ExpiresAt.Equal(completedAt.Add(downloadDefaultTTL)) {
+					t.Fatalf("changed ready sibling expiry: %+v", downloads[0])
+				}
+			} else if !downloads[0].ExpiresAt.IsZero() || downloads[0].Status != DownloadStatusAwaitingSelection {
+				t.Errorf("unprepared siblings inherited deleted video's expiry: %+v", downloads[0])
+			}
+			m.cleanupExpiredDownloads(ctx)
+			downloads, err = m.ListDownloads(ctx, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if siblingState == "ready" {
+				if len(downloads) != 0 {
+					t.Fatalf("expired ready sibling was not cleaned up: %+v", downloads)
+				}
+			} else if len(downloads) != 1 || !reflect.DeepEqual(downloads[0].Files, files[1:]) {
+				t.Fatalf("expiry cleanup removed unprepared siblings: %+v", downloads)
+			}
+		})
+	}
+}
+
+func TestGetTorrentFilesReturnsMetadataWriteError(t *testing.T) {
+	ctx := t.Context()
+	store, err := newDownloadStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := torrentlib.NewClient(torrentlib.TestingConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	infoBytes, err := bencode.Marshal(metainfo.Info{Name: "pack", Files: []metainfo.FileInfo{
+		{Length: 1, Path: []string{"a.mkv"}}, {Length: 1, Path: []string{"b.mkv"}},
+	}, PieceLength: 2, Pieces: make([]byte, 20)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := metainfo.MetaInfo{InfoBytes: infoBytes}
+	id := meta.HashInfoBytes().HexString()
+	magnet := "magnet:?xt=urn:btih:" + id
+	if _, _, err := client.AddTorrentSpec(torrentlib.TorrentSpecFromMetaInfo(&meta)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.upsert(ctx, id, magnet, "", []FileInfo{{Index: 0, Name: "a.mkv"}, {Index: 1, Name: "b.mkv"}}); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{client: client, downloads: store, cfg: config.Config{HLSPath: t.TempDir()}, active: make(map[streamKey]*streamInfo)}
+	// Keep the metadata torrent available through deletion and the failing refresh.
+	source, _, err := m.retainTorrent(ctx, magnet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		m.releaseTorrent(id, source)
+		if err := waitForDone(ctx, m.cleanupTransientPayload(id, nil)); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := m.DeleteDownloadFile(ctx, id, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Fail the atomic write without changing the persisted deletion tombstone.
+	if err := os.Mkdir(store.metadataPath(id)+".tmp", 0755); err != nil {
+		t.Fatal(err)
+	}
+	files, err := m.GetTorrentFiles(ctx, magnet)
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Path != store.metadataPath(id)+".tmp" || files != nil {
+		t.Fatalf("GetTorrentFiles() = %+v, %v; want metadata write error and no files", files, err)
+	}
+}
+
 func TestDeleteDownloadFileDefersPayloadCleanupWhileInUse(t *testing.T) {
 	for _, holder := range []string{"probe", "queued sibling", "preparing sibling"} {
 		t.Run(holder, func(t *testing.T) {

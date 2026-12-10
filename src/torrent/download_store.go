@@ -489,7 +489,7 @@ func (s *downloadStore) checkFileDeleted(ctx context.Context, id string, fileInd
 }
 
 // deleteFile keeps a tombstone so refreshing torrent metadata cannot restore it.
-func (s *downloadStore) deleteFile(ctx context.Context, id string, fileIndex int) error {
+func (s *downloadStore) deleteFile(ctx context.Context, id string, fileIndex int, hlsRoot string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -511,6 +511,11 @@ func (s *downloadStore) deleteFile(ctx context.Context, id string, fileIndex int
 		download.Status = DownloadStatusAwaitingSelection
 		download.ReadyAt = time.Time{}
 		download.PreparationErr = ""
+	}
+	// Check under the metadata lock so a sibling completing concurrently can
+	// persist its own expiry after this update.
+	if !download.ExpiresAt.IsZero() && !downloadHasReadyHLS(hlsRoot, id) {
+		download.ExpiresAt = time.Time{}
 	}
 	download.UpdatedAt = time.Now().UTC()
 	if err := os.Remove(s.mediaInfoPath(id, fileIndex)); err != nil && !errors.Is(err, os.ErrNotExist) {

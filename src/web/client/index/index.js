@@ -1450,14 +1450,17 @@ import { t, setText, number, errorKey } from './i18n.js';
     function updateSelectedFile() {
       const index = videoFiles.findIndex(file => file.index === selectedVideoIndex);
       const file = videoFiles[index];
+      const navigation = $('videoNavigation');
+      const navigationFocused = navigation.contains(document.activeElement);
       $('playerTitle').textContent = downloadTitle(findDownload(activeDownloadID));
       $('selectedFile').textContent = file?.name || '';
       $('selectedFile').title = file?.name || '';
       $('videoMenuButton').hidden = videoFiles.length <= 1;
-      $('videoNavigation').hidden = videoFiles.length <= 1;
+      navigation.hidden = videoFiles.length <= 1;
       $('previousVideo').disabled = index <= 0;
       $('nextVideo').disabled = index < 0 || index >= videoFiles.length - 1;
       setText($('videoMenuLabel'), 'player.videoPosition', { index: index + 1, count: videoFiles.length });
+      if (navigation.hidden && navigationFocused) $('closePlayer').focus({ preventScroll: true });
       updateMediaSession();
     }
     function navigateVideo(direction) {

@@ -92,18 +92,17 @@ func (m *Manager) GetTorrentFiles(ctx context.Context, magnet string) ([]FileInf
 	for i, f := range files {
 		result[i] = FileInfo{Index: i, Name: f.DisplayPath(), Size: f.Length()}
 	}
-	if download, err := m.downloads.upsert(ctx, hash, magnet, t.Info().BestName(), result); err != nil {
-		log.Printf("GetTorrentFiles: failed to write download metadata: %v", err)
-	} else {
-		result = download.Files
-		m.notifyDownloadsChanged()
-		if fileIndex, ok := defaultPreparationFile(result); ok {
-			if err := m.StartHLSPreparation(context.Background(), magnet, fileIndex); err != nil {
-				log.Printf("GetTorrentFiles: failed to start HLS preparation: %v", err)
-			}
+	download, err := m.downloads.upsert(ctx, hash, magnet, t.Info().BestName(), result)
+	if err != nil {
+		return nil, fmt.Errorf("persist torrent metadata: %w", err)
+	}
+	m.notifyDownloadsChanged()
+	if fileIndex, ok := defaultPreparationFile(download.Files); ok {
+		if err := m.StartHLSPreparation(context.Background(), magnet, fileIndex); err != nil {
+			log.Printf("GetTorrentFiles: failed to start HLS preparation: %v", err)
 		}
 	}
-	return result, nil
+	return download.Files, nil
 }
 
 func (m *Manager) StartHLSPreparation(ctx context.Context, magnet string, fileIndex int) error {
@@ -690,7 +689,7 @@ func (m *Manager) DeleteDownloadFile(ctx context.Context, id string, fileIndex i
 	if err := m.removeHlsDirs(fmt.Sprintf("%s_%d_", id, fileIndex)); err != nil {
 		return err
 	}
-	if err := m.downloads.deleteFile(ctx, id, fileIndex); err != nil {
+	if err := m.downloads.deleteFile(ctx, id, fileIndex, m.cfg.HLSPath); err != nil {
 		return err
 	}
 	m.notifyDownloadsChanged()

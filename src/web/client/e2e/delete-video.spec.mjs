@@ -83,3 +83,33 @@ test('deleting from a two-video download leaves a playable single-video card', a
   await expect(page.locator('#selectedFile')).toHaveText('02.mp4');
   await expect(page.locator('#videoMenuButton')).toBeHidden();
 });
+
+for (const count of [2, 3]) {
+  test(`keyboard deletion keeps playback and focus with ${count - 1} remaining videos`, async ({ page }) => {
+    const row = await openPlayer(page, { files: files.slice(0, count) });
+    await mockDeletion(page);
+    await row.locator('.download-open').click();
+    const video = page.locator('#video');
+    await expect.poll(() => video.evaluate(v => v.duration)).toBe(120);
+    await video.evaluate(async v => { v.currentTime = 42; await v.play(); });
+    await page.locator('#videoMenuButton').click();
+    await page.keyboard.press('Home');
+    await page.keyboard.press('ArrowRight');
+    await expect(page.getByRole('menuitem', { name: 'Delete “01.mp4”', exact: true })).toBeFocused();
+    page.once('dialog', dialog => dialog.accept());
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#downloadsMsg')).toContainText('Video deleted');
+    await expect(page.locator('#playerWorkspace')).toBeVisible();
+    await expect(page.locator('#selectedFile')).toHaveText('02.mp4');
+    if (count === 2) {
+      await expect(page.locator('#videoNavigation')).toBeHidden();
+      await expect(page.locator('#closePlayer')).toBeFocused();
+    } else {
+      await expect(page.locator('#videoMenuButton')).toBeFocused();
+    }
+    expect(await video.evaluate(v => v.paused)).toBe(false);
+    const position = await video.evaluate(v => v.currentTime);
+    expect(position).toBeGreaterThanOrEqual(42);
+    await expect.poll(() => video.evaluate(v => v.currentTime)).toBeGreaterThan(position + 0.2);
+  });
+}
