@@ -514,10 +514,15 @@ func (s *downloadStore) deleteFile(ctx context.Context, id string, fileIndex int
 	}
 	// Check under the metadata lock so a sibling completing concurrently can
 	// persist its own expiry after this update.
-	if !download.ExpiresAt.IsZero() && !downloadHasReadyHLS(hlsRoot, id) {
+	now := time.Now().UTC()
+	if !downloadHasReadyHLS(hlsRoot, id) {
 		download.ExpiresAt = time.Time{}
+	} else if download.ExpiresAt.IsZero() && download.Status != DownloadStatusPreparing {
+		// Starting a preparation cleared the old deadline. Once it is removed,
+		// retained ready output needs a new deadline even without a selection.
+		download.ExpiresAt = now.Add(downloadDefaultTTL)
 	}
-	download.UpdatedAt = time.Now().UTC()
+	download.UpdatedAt = now
 	if err := os.Remove(s.mediaInfoPath(id, fileIndex)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

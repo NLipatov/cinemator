@@ -172,8 +172,10 @@ test('deletion reconciles through a fallback when a live stream withholds its up
   page.once('dialog', dialog => dialog.accept());
   const row = page.locator('.download-row[data-id="remove"]');
   await row.locator('.download-more').click();
+  const deleted = page.waitForResponse('**/api/downloads/remove');
   await row.locator('[data-action="delete"]').click();
   await expect(page.locator('#downloadsMsg')).toContainText('Deleting');
+  await (await deleted).finished();
   expect(catalogRequests).toBe(0);
 
   await page.clock.fastForward(5100);
@@ -198,8 +200,12 @@ test('a stalled reconciliation reports a catalog error after deletion', async ({
   const row = page.locator('.download-row[data-id="remove"]');
   try {
     await row.locator('.download-more').click();
+    const deleted = page.waitForResponse('**/api/downloads/remove');
     await row.locator('[data-action="delete"]').click();
     await expect(page.locator('#downloadsMsg')).toContainText('Deleting');
+    // The reconciliation timer starts after DELETE completes, not when the
+    // loading message appears. Do not advance the clock before that response.
+    await (await deleted).finished();
     await page.clock.fastForward(5100);
     await expect.poll(() => catalogRequests).toBe(1);
     await page.clock.fastForward(15100);

@@ -245,6 +245,79 @@ func TestDeleteDownloadFileRetainsExpiryOnlyForReadySiblings(t *testing.T) {
 	}
 }
 
+func TestDeleteDownloadFileRestoresReadySiblingExpiryAfterCancellingPreparation(t *testing.T) {
+	for _, deletedIndex := range []int{0, 2} {
+		t.Run(strconv.Itoa(deletedIndex), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			store, err := newDownloadStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err := torrentlib.NewClient(torrentlib.TestingConfig(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			id := strings.Repeat("d", 40)
+			magnet := "magnet:?xt=urn:btih:" + id
+			files := []FileInfo{{Index: 0, Name: "preparing.mkv"}, {Index: 1, Name: "ready.mkv"}, {Index: 2, Name: "unprepared.mkv"}}
+			if _, err := store.upsert(ctx, id, magnet, "", files); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.finishPreparation(ctx, id, 1, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			m := &Manager{client: client, downloads: store, cfg: config.Config{HLSPath: t.TempDir()}, active: make(map[streamKey]*streamInfo)}
+			paths := (streamKey{InfoHash: id, Index: 1, Audio: -1, Subtitle: -1}).paths(m.cfg.HLSPath)
+			if err := resetStreamOutput(paths); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(paths.masterPlaylist, []byte("#EXTM3U\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := markStreamOutputReady(paths); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.StartHLSPreparation(ctx, magnet, 0); err != nil {
+				t.Fatal(err)
+			}
+			defer m.cleanup(context.Background(), streamKey{InfoHash: id, Index: 0, Audio: -1, Subtitle: -1})
+			beforeDeletion := time.Now().UTC()
+			if err := m.DeleteDownloadFile(ctx, id, deletedIndex); err != nil {
+				t.Fatal(err)
+			}
+			afterDeletion := time.Now().UTC()
+			downloads, err := m.ListDownloads(ctx, false)
+			if err != nil || len(downloads) != 1 {
+				t.Fatalf("downloads = %+v, %v", downloads, err)
+			}
+			if ready, err := streamOutputReady(paths); err != nil || !ready {
+				t.Fatalf("ready sibling output = %v, %v", ready, err)
+			}
+			got := downloads[0]
+			if deletedIndex == 0 {
+				if got.Status != DownloadStatusAwaitingSelection || got.SelectedFileIndex != nil ||
+					got.ExpiresAt.Before(beforeDeletion.Add(downloadDefaultTTL)) || got.ExpiresAt.After(afterDeletion.Add(downloadDefaultTTL)) {
+					t.Errorf("cancelled preparation did not restore ready sibling retention: %+v", got)
+				}
+			} else if got.Status != DownloadStatusPreparing || got.SelectedFileIndex == nil || *got.SelectedFileIndex != 0 || !got.ExpiresAt.IsZero() {
+				t.Errorf("deleting another file changed ongoing preparation: %+v", got)
+			}
+			expired, err := store.expiredIDs(ctx, afterDeletion.Add(2*downloadDefaultTTL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if deletedIndex == 0 && (len(expired) != 1 || expired[0] != id) {
+				t.Fatalf("ready sibling is not scheduled for expiry: %v", expired)
+			}
+			if deletedIndex != 0 && len(expired) != 0 {
+				t.Fatalf("ongoing preparation is scheduled for expiry: %v", expired)
+			}
+		})
+	}
+}
+
 func TestGetTorrentFilesReturnsMetadataWriteError(t *testing.T) {
 	ctx := t.Context()
 	store, err := newDownloadStore(t.TempDir())
