@@ -14,6 +14,68 @@ import (
 
 const streamReadyVersion = "2\n"
 
+type mediaInfoRequest struct {
+	infoHash  string
+	fileIndex int
+	cancel    context.CancelCauseFunc
+	done      chan struct{}
+}
+
+func (m *Manager) registerMediaInfoRequest(ctx context.Context, hash string, fileIndex int) (context.Context, *mediaInfoRequest, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		m.mu.Lock()
+		if deletionDone := m.deletions[hash]; deletionDone != nil {
+			m.mu.Unlock()
+			if err := waitForDone(ctx, deletionDone); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		requestCtx, cancel := context.WithCancelCause(ctx)
+		request := &mediaInfoRequest{infoHash: hash, fileIndex: fileIndex, cancel: cancel, done: make(chan struct{})}
+		if m.mediaRequests == nil {
+			m.mediaRequests = make(map[*mediaInfoRequest]struct{})
+		}
+		m.mediaRequests[request] = struct{}{}
+		m.mu.Unlock()
+		return requestCtx, request, nil
+	}
+}
+
+func (m *Manager) finishMediaInfoRequest(request *mediaInfoRequest) {
+	request.cancel(nil)
+	m.mu.Lock()
+	delete(m.mediaRequests, request)
+	// getMediaInfo has already released its torrent reference and probe source.
+	close(request.done)
+	m.mu.Unlock()
+}
+
+// Deletion must be reserved before cancelling requests, so new requests cannot
+// retain the torrent while existing ones stop. A negative index matches all files.
+func (m *Manager) cancelMediaInfoRequests(ctx context.Context, hash string, fileIndex int) error {
+	m.mu.Lock()
+	var requests []*mediaInfoRequest
+	for request := range m.mediaRequests {
+		if request.infoHash == hash && (fileIndex < 0 || request.fileIndex == fileIndex) {
+			requests = append(requests, request)
+		}
+	}
+	m.mu.Unlock()
+	for _, request := range requests {
+		request.cancel(ErrDownloadFileNotFound)
+	}
+	for _, request := range requests {
+		if err := waitForDone(ctx, request.done); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *Manager) cleanup(ctx context.Context, key streamKey) error {
 	return m.cleanupMatching(ctx, key, nil)
 }

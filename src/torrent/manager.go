@@ -26,6 +26,7 @@ type Manager struct {
 	torrentOps     map[string]chan struct{}    // Serializes add and drop for each torrent.
 	preparationOps map[string]chan struct{}    // Serializes preparation selection for each torrent.
 	deletions      map[string]chan struct{}    // Prevents new streams while a download is being deleted.
+	mediaRequests  map[*mediaInfoRequest]struct{}
 	sources        *rangeServer
 	downloads      *downloadStore
 	events         *downloadEventBroadcaster
@@ -310,6 +311,19 @@ func (m *Manager) GetMediaInfo(ctx context.Context, magnet string, fileIndex int
 	if err != nil {
 		return media.MediaInfo{}, err
 	}
+	ctx, request, err := m.registerMediaInfoRequest(ctx, hash, fileIndex)
+	if err != nil {
+		return media.MediaInfo{}, err
+	}
+	defer m.finishMediaInfoRequest(request)
+	info, err := m.getMediaInfo(ctx, magnet, hash, fileIndex)
+	if cause := context.Cause(ctx); errors.Is(cause, ErrDownloadFileNotFound) {
+		return media.MediaInfo{}, cause
+	}
+	return info, err
+}
+
+func (m *Manager) getMediaInfo(ctx context.Context, magnet, hash string, fileIndex int) (media.MediaInfo, error) {
 	if err := m.downloads.checkFileDeleted(ctx, hash, fileIndex); err != nil {
 		return media.MediaInfo{}, err
 	}
@@ -629,6 +643,9 @@ func (m *Manager) DeleteDownload(ctx context.Context, id string) error {
 }
 
 func (m *Manager) deleteDownload(ctx context.Context, id string) error {
+	if err := m.cancelMediaInfoRequests(ctx, id, -1); err != nil {
+		return err
+	}
 	keys := m.streamKeysForDownload(id)
 	for _, key := range keys {
 		if err := m.cleanup(ctx, key); err != nil {
@@ -677,6 +694,9 @@ func (m *Manager) DeleteDownloadFile(ctx context.Context, id string, fileIndex i
 	}
 	if len(download.Files) == 1 {
 		return m.deleteDownload(ctx, id)
+	}
+	if err := m.cancelMediaInfoRequests(ctx, id, fileIndex); err != nil {
+		return err
 	}
 	for _, key := range m.streamKeysForDownload(id) {
 		if key.Index == fileIndex {

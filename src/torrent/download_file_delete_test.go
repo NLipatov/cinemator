@@ -555,3 +555,114 @@ func TestGetMediaInfoRejectsFileDeletedWhileWaiting(t *testing.T) {
 		})
 	}
 }
+
+func TestDeletionCancelsMetadataRequestsOnlyForRemovedFiles(t *testing.T) {
+	for _, scenario := range []string{"remaining file", "sibling request", "whole download"} {
+		t.Run(scenario, func(t *testing.T) {
+			store, err := newDownloadStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err := torrentlib.NewClient(torrentlib.TestingConfig(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			id := strings.Repeat("f", 40)
+			magnet := "magnet:?xt=urn:btih:" + id
+			files := []FileInfo{{Index: 0, Name: "one.mkv"}, {Index: 1, Name: "two.mkv"}}
+			if _, err := store.upsert(ctx, id, magnet, "", files); err != nil {
+				t.Fatal(err)
+			}
+			m := &Manager{client: client, downloads: store, cfg: config.Config{HLSPath: t.TempDir()}, active: make(map[streamKey]*streamInfo)}
+			indices := []int{0, 0}
+			if scenario != "remaining file" {
+				indices = append(indices, 1)
+			}
+			results := make([]chan error, len(indices))
+			for i, index := range indices {
+				results[i] = make(chan error, 1)
+				go func() {
+					_, err := m.GetMediaInfo(ctx, magnet, index)
+					results[i] <- err
+					close(results[i])
+				}()
+			}
+			defer func() {
+				cancel()
+				for _, result := range results {
+					<-result
+				}
+				_ = waitForDone(context.Background(), m.cleanupTransientPayload(id, nil))
+			}()
+			// No peers supply metadata. Wait until every request owns a torrent
+			// reference, so deletion must interrupt a real metadata wait.
+			for {
+				m.mu.Lock()
+				refs := m.torrents[id]
+				m.mu.Unlock()
+				if refs == len(indices) {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal("media requests did not retain their torrent")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if err := m.DeleteDownloadFile(ctx, id, 0); err != nil {
+				t.Fatal(err)
+			}
+			m.mu.Lock()
+			refs := m.torrents[id]
+			m.mu.Unlock()
+			if refs != len(indices)-2 {
+				t.Fatalf("deletion left %d references, want only %d sibling references", refs, len(indices)-2)
+			}
+			for _, result := range results[:2] {
+				select {
+				case err := <-result:
+					if !errors.Is(err, ErrDownloadFileNotFound) {
+						t.Fatalf("removed file's metadata request = %v", err)
+					}
+				case <-ctx.Done():
+					t.Fatal("removed file's metadata request kept waiting")
+				}
+			}
+			if len(results) == 3 {
+				select {
+				case err := <-results[2]:
+					t.Fatalf("sibling's metadata wait was interrupted: %v", err)
+				default:
+				}
+			}
+			if scenario == "whole download" {
+				err = m.DeleteDownload(ctx, id)
+			} else {
+				err = m.DeleteDownloadFile(ctx, id, 1)
+			}
+			if err != nil {
+				t.Fatalf("deleting remaining download = %v", err)
+			}
+			if len(results) == 3 {
+				select {
+				case err := <-results[2]:
+					if !errors.Is(err, ErrDownloadFileNotFound) {
+						t.Fatalf("last file's metadata request = %v", err)
+					}
+				case <-ctx.Done():
+					t.Fatal("last file's metadata request kept waiting")
+				}
+			}
+			downloads, err := m.ListDownloads(ctx, false)
+			if err != nil || len(downloads) != 0 {
+				t.Fatalf("downloads remain after deletion: %+v, %v", downloads, err)
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("deletion needed request cancellation: %v", ctx.Err())
+			}
+		})
+	}
+}
