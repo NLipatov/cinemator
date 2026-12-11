@@ -121,6 +121,7 @@ export default {
     other: 'Срок хранения продлён на {count} дня',
   },
   'downloads.deleteFile': 'Удалить данные «{title}»',
+  'downloads.retryDeleteFile': 'Повторить очистку данных «{title}»',
   'downloads.confirmDeleteFile': 'Удалить скачанные данные видео «{title}»? Видео останется в списке, его можно скачать заново. Остальные видео сохранятся.',
   'downloads.deletingFile': 'Удаляем данные видео…',
   'downloads.fileDeleted': 'Данные видео удалены',

@@ -246,6 +246,19 @@ func TestDeleteDownloadFileReportsDiskCleanupErrorsAndCanRetry(t *testing.T) {
 			if _, err := os.Stat(retainedFile); err != nil {
 				t.Fatalf("failed cleanup did not retain the blocked file: %v", err)
 			}
+			// Reload the persisted catalog so retry does not depend on browser or
+			// process memory, even after the HLS output was already removed.
+			m.downloads, err = newDownloadStore(store.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.downloads.upsert(ctx, id, "magnet:?xt=urn:btih:"+id, "", files); err != nil {
+				t.Fatal(err)
+			}
+			failed, err := m.ListDownloads(ctx, true)
+			if err != nil || len(failed) != 1 || !reflect.DeepEqual(failed[0].CleanupFailedFileIndices, []int{0}) || failed[0].DiskSize == 0 {
+				t.Fatalf("failed cleanup is not retryable after restart: %+v, %v", failed, err)
+			}
 			if err := os.Chmod(blockedDir, 0755); err != nil {
 				t.Fatal(err)
 			}
@@ -258,7 +271,7 @@ func TestDeleteDownloadFileReportsDiskCleanupErrorsAndCanRetry(t *testing.T) {
 				}
 			}
 			after, err := m.ListDownloads(ctx, true)
-			if err != nil || len(after) != 1 || after[0].DiskSize != 0 || !reflect.DeepEqual(after[0].Files, files) {
+			if err != nil || len(after) != 1 || after[0].DiskSize != 0 || len(after[0].CleanupFailedFileIndices) != 0 || !reflect.DeepEqual(after[0].Files, files) {
 				t.Fatalf("cleared download = %+v, %v; want zero media bytes and retained catalog", after, err)
 			}
 		})
@@ -890,7 +903,7 @@ func TestRestartRestoresFilesHiddenByOlderVersions(t *testing.T) {
 		t.Fatal("old file list was not refreshed")
 	}
 	downloads, err := m.ListDownloads(ctx, false)
-	if err != nil || len(downloads) != 1 || !reflect.DeepEqual(downloads[0].Files, files) || !reflect.DeepEqual(downloads[0].DeletedFileIndices, []int{0}) {
+	if err != nil || len(downloads) != 1 || !reflect.DeepEqual(downloads[0].Files, files) || !reflect.DeepEqual(downloads[0].DeletedFileIndices, []int{0}) || len(downloads[0].CleanupFailedFileIndices) != 0 {
 		t.Fatalf("restored catalog = %+v, %v", downloads, err)
 	}
 	for {

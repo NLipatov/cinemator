@@ -116,6 +116,7 @@ export default {
   'downloads.extending': 'Extending storage time…',
   'downloads.extended': { one: 'Storage time extended by {count} day', other: 'Storage time extended by {count} days' },
   'downloads.deleteFile': 'Clear data for “{title}”',
+  'downloads.retryDeleteFile': 'Retry clearing data for “{title}”',
   'downloads.confirmDeleteFile': 'Clear downloaded data for “{title}”? The video will stay in the list and can be downloaded again. Other videos will be kept.',
   'downloads.deletingFile': 'Clearing video data…',
   'downloads.fileDeleted': 'Video data cleared',

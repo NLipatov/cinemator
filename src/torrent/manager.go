@@ -720,11 +720,11 @@ func (m *Manager) deleteDownload(ctx context.Context, id string) error {
 }
 
 // DeleteDownloadFile removes all renditions of one file while keeping sibling streams.
-func (m *Manager) DeleteDownloadFile(ctx context.Context, id string, fileIndex int) error {
+func (m *Manager) DeleteDownloadFile(ctx context.Context, id string, fileIndex int) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	id, err := cleanInfoHash(id)
+	id, err = cleanInfoHash(id)
 	if err != nil {
 		return err
 	}
@@ -742,6 +742,12 @@ func (m *Manager) DeleteDownloadFile(ctx context.Context, id string, fileIndex i
 	if !hasFileIndex(download.Files, fileIndex) {
 		return ErrDownloadFileNotFound
 	}
+	defer func() {
+		// Keep failed cleanup retryable after a catalog refresh or server restart,
+		// even when HLS removal already persisted the cleared-data marker.
+		err = errors.Join(err, m.downloads.setFileCleanupFailed(id, fileIndex, err != nil))
+		m.notifyDownloadsChanged()
+	}()
 	if err := m.cancelMediaInfoRequests(ctx, id, fileIndex); err != nil {
 		return err
 	}

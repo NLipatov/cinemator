@@ -116,6 +116,7 @@ export default {
   'downloads.extending': '正在延長保留時間…',
   'downloads.extended': { other: '保留時間已延長 {count} 天' },
   'downloads.deleteFile': '清除「{title}」的資料',
+  'downloads.retryDeleteFile': '重試清除「{title}」的資料',
   'downloads.confirmDeleteFile': '清除「{title}」的已下載資料？影片會保留在清單中，可重新下載。其他影片將保留。',
   'downloads.deletingFile': '正在清除影片資料…',
   'downloads.fileDeleted': '影片資料已清除',

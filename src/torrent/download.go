@@ -33,15 +33,16 @@ type Download struct {
 	Files               []FileInfo     `json:"files"`
 	PreparedFileIndices []int          `json:"preparedFileIndices,omitempty"`
 	// DeletedFileIndices records cleared local data, not exclusions from Files.
-	DeletedFileIndices []int                `json:"deletedFileIndices,omitempty"`
-	SelectedFileIndex  *int                 `json:"selectedFileIndex,omitempty"`
-	ReadyAt            time.Time            `json:"readyAt,omitempty"`
-	PreparationErr     string               `json:"preparationError,omitempty"`
-	CreatedAt          time.Time            `json:"createdAt"`
-	UpdatedAt          time.Time            `json:"updatedAt"`
-	LastAccessedAt     time.Time            `json:"lastAccessedAt"`
-	ExpiresAt          time.Time            `json:"expiresAt"`
-	Progress           *PreparationProgress `json:"progress,omitempty"`
+	DeletedFileIndices       []int                `json:"deletedFileIndices,omitempty"`
+	CleanupFailedFileIndices []int                `json:"cleanupFailedFileIndices,omitempty"`
+	SelectedFileIndex        *int                 `json:"selectedFileIndex,omitempty"`
+	ReadyAt                  time.Time            `json:"readyAt,omitempty"`
+	PreparationErr           string               `json:"preparationError,omitempty"`
+	CreatedAt                time.Time            `json:"createdAt"`
+	UpdatedAt                time.Time            `json:"updatedAt"`
+	LastAccessedAt           time.Time            `json:"lastAccessedAt"`
+	ExpiresAt                time.Time            `json:"expiresAt"`
+	Progress                 *PreparationProgress `json:"progress,omitempty"`
 }
 
 type PreparationProgress struct {

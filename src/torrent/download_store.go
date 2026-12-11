@@ -527,6 +527,25 @@ func (s *downloadStore) deleteFile(ctx context.Context, id string, fileIndex int
 	return s.writeLocked(download)
 }
 
+func (s *downloadStore) setFileCleanupFailed(id string, fileIndex int, failed bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	download, err := s.readLocked(id)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(download.CleanupFailedFileIndices, fileIndex) == failed {
+		return nil
+	}
+	if failed {
+		download.CleanupFailedFileIndices = append(download.CleanupFailedFileIndices, fileIndex)
+	} else {
+		download.CleanupFailedFileIndices = slices.DeleteFunc(download.CleanupFailedFileIndices, func(index int) bool { return index == fileIndex })
+	}
+	download.UpdatedAt = time.Now().UTC()
+	return s.writeLocked(download)
+}
+
 func (s *downloadStore) deletePayload(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err

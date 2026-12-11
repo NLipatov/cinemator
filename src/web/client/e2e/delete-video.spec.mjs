@@ -88,7 +88,7 @@ test('keyboard deletion can be cancelled and server errors keep the video', asyn
   await expect(page.locator('#playerWorkspace')).toBeHidden();
 });
 
-test('a later catalog refresh does not turn a disk cleanup error into success', async ({ page }) => {
+test('a disk cleanup error stays retryable after catalog refresh and page reload', async ({ page }) => {
   const row = await openPlayer(page, { files });
   await mockDeletion(page, { fail: true });
   await row.locator('.download-open').click();
@@ -103,12 +103,39 @@ test('a later catalog refresh does not turn a disk cleanup error into success', 
   const downloads = await page.evaluate(() => fetch('/api/downloads').then(r => r.json()));
   downloads[0].preparedFileIndices = [];
   downloads[0].deletedFileIndices = [4];
+  downloads[0].cleanupFailedFileIndices = [4];
   downloads[0].status = 'awaiting_selection';
   delete downloads[0].selectedFileIndex;
   await page.route(/\/api\/downloads(?:\?|$)/, route => route.fulfill({ json: downloads }));
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await expect(page.locator('#playerWorkspace')).toBeHidden();
   await expect(page.locator('#downloadsMsg')).toContainText('Could not clear video data');
+  await expect(row.locator('.download-videos')).toHaveText('3 videos');
+  await row.locator('.download-videos').click();
+  const retry = page.getByRole('menuitem', { name: 'Retry clearing data for “02.mp4”', exact: true });
+  await expect(retry).toBeVisible();
+
+  await page.reload();
+  await row.locator('.download-videos').click();
+  await expect(retry).toBeVisible();
+  const preparations = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().includes('/api/hls/prepare')) preparations.push(request);
+  });
+  let retries = 0;
+  await page.route('**/api/downloads/ready/files/4', route => {
+    retries++;
+    downloads[0].cleanupFailedFileIndices = [];
+    return route.fulfill({ status: 204 });
+  });
+  page.once('dialog', dialog => dialog.accept());
+  await retry.click();
+  await expect(page.locator('#downloadsMsg')).toContainText('Video data cleared');
+  expect(retries).toBe(1);
+  expect(preparations).toHaveLength(0);
+  await row.locator('.download-videos').click();
+  await expect(retry).toHaveCount(0);
+  await expect(page.getByRole('menuitemradio', { name: '02.mp4', exact: true })).toBeVisible();
   await expect(row.locator('.download-videos')).toHaveText('3 videos');
 });
 

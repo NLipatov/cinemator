@@ -116,6 +116,7 @@ export default {
   'downloads.extending': '正在延长保留时间…',
   'downloads.extended': { other: '保留时间已延长 {count} 天' },
   'downloads.deleteFile': '清除“{title}”的数据',
+  'downloads.retryDeleteFile': '重试清除“{title}”的数据',
   'downloads.confirmDeleteFile': '清除“{title}”的已下载数据？视频将保留在列表中，可重新下载。其他视频将保留。',
   'downloads.deletingFile': '正在清除视频数据…',
   'downloads.fileDeleted': '视频数据已清除',
