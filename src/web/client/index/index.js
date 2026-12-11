@@ -740,8 +740,9 @@ import { t, setText, number, errorKey } from './i18n.js';
       updateDownloadSamples(downloadCatalog);
       progressUnavailable = false;
       const current = findDownload(previousActiveID);
-      const removedFile = previous && current && previous.files?.some(file => file.index === selectedVideoIndex) &&
-        !current.files?.some(file => file.index === selectedVideoIndex);
+      const removedFile = previous && current && (
+        previous.files?.some(file => file.index === selectedVideoIndex) && !current.files?.some(file => file.index === selectedVideoIndex) ||
+        !previous.deletedFileIndices?.includes(selectedVideoIndex) && current.deletedFileIndices?.includes(selectedVideoIndex));
       const removed = previous && (!current || previous.createdAt !== current.createdAt || removedFile);
       const restorePlayerFocus = removed && $('playerWorkspace').contains(document.activeElement);
       if (removed) {
@@ -760,7 +761,8 @@ import { t, setText, number, errorKey } from './i18n.js';
       renderDownloads(downloadCatalog, changedIDs);
       renderPreparationProgress();
       if (initial) showMsg('downloadsMsg', '');
-      if (removed) showMsg('downloadsMsg', removedFile ? 'downloads.fileDeleted' : 'downloads.deleted');
+      // Only the DELETE response confirms that source cleanup also succeeded.
+      if (removed && !removedFile) showMsg('downloadsMsg', 'downloads.deleted');
       if (restorePlayerFocus) focusDownloadAt(previousIndex);
       for (const waiter of downloadUpdateWaiters) waiter();
     }
@@ -1008,18 +1010,29 @@ import { t, setText, number, errorKey } from './i18n.js';
       }
     }
 
+    function canClearVideo(download, fileIndex) {
+      if (!download) return false;
+      if (download.cleanupFailedFileIndices?.includes(fileIndex)) return true;
+      return !download.deletedFileIndices?.includes(fileIndex) && (
+        download.preparedFileIndices?.includes(fileIndex) ||
+        download.status === 'preparing' && download.selectedFileIndex === fileIndex);
+    }
+
     async function deleteVideoFile(id, fileIndex) {
       const download = findDownload(id);
       const file = download?.files?.find(file => file.index === fileIndex);
       const key = `${id}:${fileIndex}`;
-      if (!file || deletingVideoFiles.has(key) || !window.confirm(t('downloads.confirmDeleteFile', { title: file.name }))) return;
+      if (!file || !canClearVideo(download, fileIndex) || deletingVideoFiles.has(key) || !window.confirm(t('downloads.confirmDeleteFile', { title: file.name }))) return;
       deletingVideoFiles.add(key);
       closeVideoMenu(true);
       showMsg('downloadsMsg', 'downloads.deletingFile', false, true);
       try {
         const res = await apiFetch(`/api/downloads/${encodeURIComponent(id)}/files/${fileIndex}`, { method: 'DELETE' });
         if (!res.ok) throw await responseError(res, 'errors.deleteFile');
-        const confirmed = await waitForDownloadUpdate(() => !findDownload(id)?.files?.some(file => file.index === fileIndex));
+        const confirmed = await waitForDownloadUpdate(() => {
+          const current = findDownload(id);
+          return !current || current.deletedFileIndices?.includes(fileIndex) && !current.cleanupFailedFileIndices?.includes(fileIndex);
+        });
         if (!confirmed) throw new Error('errors.downloads');
         showMsg('downloadsMsg', 'downloads.fileDeleted');
       } catch (error) {
@@ -1315,10 +1328,15 @@ import { t, setText, number, errorKey } from './i18n.js';
         const remove = row.querySelector('.video-file-delete');
         updateText(item.querySelector('.video-file-name'), file.name);
         updateAttribute(item, 'aria-checked', String(file.index === current));
-        updateAttribute(remove, 'aria-label', t('downloads.deleteFile', { title: file.name }));
-        updateAttribute(remove, 'title', t('downloads.deleteFile', { title: file.name }));
         const id = downloadID ?? activeDownloadID;
-        remove.hidden = !id;
+        const currentDownload = findDownload(id);
+        const label = currentDownload?.cleanupFailedFileIndices?.includes(file.index) ? 'downloads.retryDeleteFile' : 'downloads.deleteFile';
+        updateAttribute(remove, 'aria-label', t(label, { title: file.name }));
+        updateAttribute(remove, 'title', t(label, { title: file.name }));
+        const canClear = canClearVideo(currentDownload, file.index);
+        const restoreFileFocus = !canClear && document.activeElement === remove;
+        remove.hidden = !canClear;
+        if (restoreFileFocus) item.focus({ preventScroll: true });
         remove.disabled = deletingVideoFiles.has(`${id}:${file.index}`);
         const tabIndex = file.index === current ? 0 : -1;
         if (item.tabIndex !== tabIndex) item.tabIndex = tabIndex;

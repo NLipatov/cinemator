@@ -75,9 +75,7 @@ func (s *downloadStore) upsert(ctx context.Context, id, magnet, torrentName stri
 	if name := strings.TrimSpace(torrentName); name != "" && name != metainfo.NoName {
 		download.TorrentName = name
 	}
-	download.Files = slices.DeleteFunc(cloneFiles(files), func(file FileInfo) bool {
-		return slices.Contains(download.DeletedFileIndices, file.Index)
-	})
+	download.Files = cloneFiles(files)
 	download.Size = totalFileSize(download.Files)
 	download.Title = downloadTitle(download)
 	download.UpdatedAt = now
@@ -277,6 +275,7 @@ func (s *downloadStore) beginPreparation(ctx context.Context, id string, fileInd
 	}
 
 	now := time.Now().UTC()
+	download.DeletedFileIndices = slices.DeleteFunc(download.DeletedFileIndices, func(index int) bool { return index == fileIndex })
 	download.SelectedFileIndex = intPointer(fileIndex)
 	download.Status = DownloadStatusPreparing
 	download.ReadyAt = time.Time{}
@@ -488,7 +487,7 @@ func (s *downloadStore) checkFileDeleted(ctx context.Context, id string, fileInd
 	return nil
 }
 
-// deleteFile keeps a tombstone so refreshing torrent metadata cannot restore it.
+// deleteFile clears local preparation state while keeping the torrent's file list.
 func (s *downloadStore) deleteFile(ctx context.Context, id string, fileIndex int, hlsRoot string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -502,10 +501,9 @@ func (s *downloadStore) deleteFile(ctx context.Context, id string, fileIndex int
 	if !hasFileIndex(download.Files, fileIndex) {
 		return ErrDownloadFileNotFound
 	}
-	download.Files = slices.DeleteFunc(download.Files, func(file FileInfo) bool { return file.Index == fileIndex })
-	download.DeletedFileIndices = append(download.DeletedFileIndices, fileIndex)
-	download.Size = totalFileSize(download.Files)
-	download.Title = downloadTitle(download)
+	if !slices.Contains(download.DeletedFileIndices, fileIndex) {
+		download.DeletedFileIndices = append(download.DeletedFileIndices, fileIndex)
+	}
 	if download.SelectedFileIndex != nil && *download.SelectedFileIndex == fileIndex {
 		download.SelectedFileIndex = nil
 		download.Status = DownloadStatusAwaitingSelection
@@ -526,6 +524,25 @@ func (s *downloadStore) deleteFile(ctx context.Context, id string, fileIndex int
 	if err := os.Remove(s.mediaInfoPath(id, fileIndex)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	return s.writeLocked(download)
+}
+
+func (s *downloadStore) setFileCleanupFailed(id string, fileIndex int, failed bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	download, err := s.readLocked(id)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(download.CleanupFailedFileIndices, fileIndex) == failed {
+		return nil
+	}
+	if failed {
+		download.CleanupFailedFileIndices = append(download.CleanupFailedFileIndices, fileIndex)
+	} else {
+		download.CleanupFailedFileIndices = slices.DeleteFunc(download.CleanupFailedFileIndices, func(index int) bool { return index == fileIndex })
+	}
+	download.UpdatedAt = time.Now().UTC()
 	return s.writeLocked(download)
 }
 
@@ -677,6 +694,7 @@ func (s *downloadStore) writeLocked(download Download) error {
 	}
 	download.ID = id
 	download.DiskSize = 0
+	download.PreparedFileIndices = nil
 	data, err := json.MarshalIndent(download, "", "  ")
 	if err != nil {
 		return err

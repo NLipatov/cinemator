@@ -17,7 +17,7 @@ audio.writeUInt16LE(16, 34);
 audio.write("data", 36);
 audio.writeUInt32LE(audio.length - 44, 40);
 
-export async function openPlayer(page, { source = "HLS", tracks = 1, language = "en", subtitles = [], files, nativeOffset } = {}) {
+export async function openPlayer(page, { source = "HLS", tracks = 1, language = "en", subtitles = [], files, preparedFileIndices = [4], nativeOffset } = {}) {
   await page.addInitScript(({ source, nativeOffset }) => {
     // Tests start playback explicitly so seek assertions do not race autoplay.
     document.addEventListener("DOMContentLoaded", () => {
@@ -77,6 +77,7 @@ export async function openPlayer(page, { source = "HLS", tracks = 1, language = 
     size: 1024,
     expiresAt: "2099-01-01T00:00:00Z",
     selectedFileIndex: 4,
+    preparedFileIndices,
     files: files ?? [
       { index: 2, name: "Episode 1.mkv", size: 512 },
       { index: 4, name: "Episode 2.mkv", size: 512 },

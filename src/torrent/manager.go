@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -76,6 +77,10 @@ func NewManager(appConfig config.Config) (*Manager, error) {
 }
 
 func (m *Manager) GetTorrentFiles(ctx context.Context, magnet string) ([]FileInfo, error) {
+	return m.getTorrentFiles(ctx, magnet, true)
+}
+
+func (m *Manager) getTorrentFiles(ctx context.Context, magnet string, autoPrepare bool) ([]FileInfo, error) {
 	t, hash, err := m.retainTorrent(ctx, magnet)
 	if err != nil {
 		return nil, err
@@ -98,8 +103,8 @@ func (m *Manager) GetTorrentFiles(ctx context.Context, magnet string) ([]FileInf
 		return nil, fmt.Errorf("persist torrent metadata: %w", err)
 	}
 	m.notifyDownloadsChanged()
-	if fileIndex, ok := defaultPreparationFile(download.Files); ok {
-		if err := m.StartHLSPreparation(context.Background(), magnet, fileIndex); err != nil {
+	if fileIndex, ok := defaultPreparationFile(download.Files); ok && autoPrepare && len(download.DeletedFileIndices) == 0 {
+		if err := m.startHLSPreparation(context.Background(), magnet, fileIndex, false); err != nil {
 			log.Printf("GetTorrentFiles: failed to start HLS preparation: %v", err)
 		}
 	}
@@ -107,6 +112,10 @@ func (m *Manager) GetTorrentFiles(ctx context.Context, magnet string) ([]FileInf
 }
 
 func (m *Manager) StartHLSPreparation(ctx context.Context, magnet string, fileIndex int) error {
+	return m.startHLSPreparation(ctx, magnet, fileIndex, true)
+}
+
+func (m *Manager) startHLSPreparation(ctx context.Context, magnet string, fileIndex int, explicit bool) error {
 	_, hash, err := parseMagnet(magnet)
 	if err != nil {
 		return err
@@ -117,6 +126,15 @@ func (m *Manager) StartHLSPreparation(ctx context.Context, magnet string, fileIn
 		return err
 	}
 	defer m.finishPreparationOperation(hash, operationDone)
+	// An automatic start may have waited while deletion cleared this file.
+	if !explicit {
+		if err := m.downloads.checkFileDeleted(ctx, hash, fileIndex); err != nil {
+			if errors.Is(err, ErrDownloadFileNotFound) {
+				return nil
+			}
+			return err
+		}
+	}
 	ready, err := streamOutputReady(key.paths(m.cfg.HLSPath))
 	if err != nil {
 		return err
@@ -261,6 +279,15 @@ func (m *Manager) resumePreparations() {
 		if download.Status == DownloadStatusExpired {
 			continue
 		}
+		// Versions before cache-only deletion removed these entries from Files.
+		// Recover their original names and indices from torrent metadata without
+		// blocking restoration of other downloads when peers are unavailable.
+		for _, index := range download.DeletedFileIndices {
+			if !hasFileIndex(download.Files, index) {
+				go m.restoreFileCatalog(download)
+				break
+			}
+		}
 		if download.Status == DownloadStatusFailed {
 			if err := m.removeIncompleteDownloadHlsDirs(download.ID); err != nil {
 				log.Printf("failed to remove incomplete HLS after restart: hash=%s, err=%v", download.ID, err)
@@ -270,7 +297,7 @@ func (m *Manager) resumePreparations() {
 			continue
 		}
 		if download.Status == DownloadStatusReady && download.SelectedFileIndex != nil {
-			if restoreErr := m.StartHLSPreparation(context.Background(), download.Magnet, *download.SelectedFileIndex); restoreErr != nil {
+			if restoreErr := m.startHLSPreparation(context.Background(), download.Magnet, *download.SelectedFileIndex, false); restoreErr != nil {
 				log.Printf("failed to reconcile ready HLS for %s: %v", download.ID, restoreErr)
 			}
 			continue
@@ -281,15 +308,36 @@ func (m *Manager) resumePreparations() {
 			}
 			continue
 		}
-		if download.SelectedFileIndex == nil {
+		if download.SelectedFileIndex == nil && len(download.DeletedFileIndices) == 0 {
 			fileIndex, ok := defaultPreparationFile(download.Files)
 			if !ok {
 				continue
 			}
-			if err := m.StartHLSPreparation(context.Background(), download.Magnet, fileIndex); err != nil {
+			if err := m.startHLSPreparation(context.Background(), download.Magnet, fileIndex, false); err != nil {
 				log.Printf("failed to restore HLS preparation for %s: %v", download.ID, err)
 			}
 		}
+	}
+}
+
+func (m *Manager) restoreFileCatalog(download Download) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	// Treat the refresh as a download-wide metadata request so deleting the
+	// whole download cancels it and waits for its source to be released.
+	ctx, request, err := m.registerMediaInfoRequest(ctx, download.ID, -1)
+	if err != nil {
+		return
+	}
+	defer m.finishMediaInfoRequest(request)
+	m.downloads.mu.Lock()
+	_, err = m.downloads.readLocked(download.ID)
+	m.downloads.mu.Unlock()
+	if err != nil {
+		return
+	}
+	if _, err := m.getTorrentFiles(ctx, download.Magnet, false); err != nil && ctx.Err() == nil {
+		log.Printf("failed to restore cleared files for %s: %v", download.ID, err)
 	}
 }
 
@@ -603,10 +651,12 @@ func (m *Manager) ListDownloads(ctx context.Context, includeDiskSize bool) ([]Do
 		return nil, err
 	}
 	var hlsSizes map[string]int64
+	preparedFiles := preparedFileIndices(m.cfg.HLSPath)
 	if includeDiskSize {
 		hlsSizes = hlsDiskSizes(m.cfg.HLSPath)
 	}
 	for i := range downloads {
+		downloads[i].PreparedFileIndices = preparedFiles[downloads[i].ID]
 		downloads[i].DiskSize += hlsSizes[downloads[i].ID]
 		if downloads[i].Status == DownloadStatusPreparing && downloads[i].SelectedFileIndex != nil {
 			downloads[i].Progress = m.preparationProgress(ctx, downloads[i])
@@ -670,11 +720,11 @@ func (m *Manager) deleteDownload(ctx context.Context, id string) error {
 }
 
 // DeleteDownloadFile removes all renditions of one file while keeping sibling streams.
-func (m *Manager) DeleteDownloadFile(ctx context.Context, id string, fileIndex int) error {
+func (m *Manager) DeleteDownloadFile(ctx context.Context, id string, fileIndex int) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	id, err := cleanInfoHash(id)
+	id, err = cleanInfoHash(id)
 	if err != nil {
 		return err
 	}
@@ -692,9 +742,12 @@ func (m *Manager) DeleteDownloadFile(ctx context.Context, id string, fileIndex i
 	if !hasFileIndex(download.Files, fileIndex) {
 		return ErrDownloadFileNotFound
 	}
-	if len(download.Files) == 1 {
-		return m.deleteDownload(ctx, id)
-	}
+	defer func() {
+		// Keep failed cleanup retryable after a catalog refresh or server restart,
+		// even when HLS removal already persisted the cleared-data marker.
+		err = errors.Join(err, m.downloads.setFileCleanupFailed(id, fileIndex, err != nil))
+		m.notifyDownloadsChanged()
+	}()
 	if err := m.cancelMediaInfoRequests(ctx, id, fileIndex); err != nil {
 		return err
 	}
@@ -713,7 +766,8 @@ func (m *Manager) DeleteDownloadFile(ctx context.Context, id string, fileIndex i
 		return err
 	}
 	m.notifyDownloadsChanged()
-	return waitForDone(ctx, m.cleanupTransientPayload(id, nil))
+	// Once the cleared state is saved, finish reclamation even if the caller disconnects.
+	return m.deleteTransientPayload(context.Background(), id, nil)
 }
 
 func (m *Manager) touchDownload(ctx context.Context, id string) {
@@ -882,6 +936,30 @@ func downloadHasReadyHLS(root, id string) bool {
 		}
 	}
 	return false
+}
+
+func preparedFileIndices(root string) map[string][]int {
+	prepared := make(map[string][]int)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return prepared
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		key, err := parseStreamDir(entry.Name())
+		if err != nil || slices.Contains(prepared[key.InfoHash], key.Index) {
+			continue
+		}
+		if ready, err := streamOutputReady(key.paths(root)); err == nil && ready {
+			prepared[key.InfoHash] = append(prepared[key.InfoHash], key.Index)
+		}
+	}
+	for _, indices := range prepared {
+		slices.Sort(indices)
+	}
+	return prepared
 }
 
 func defaultPreparationFile(files []FileInfo) (int, bool) {
