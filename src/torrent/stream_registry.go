@@ -366,43 +366,56 @@ func (m *Manager) releaseTorrent(hash string, t *torrent.Torrent) <-chan struct{
 func (m *Manager) cleanupTransientPayload(hash string, released *torrent.Torrent) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
-		operationDone, _ := m.reserveTorrentOperation(context.Background(), hash)
-		m.mu.Lock()
-		inUse := m.torrents[hash] > 0
-		// A registered run may still be waiting to acquire its torrent reference.
-		for key, stream := range m.active {
-			if key.InfoHash == hash && !stream.completed {
-				inUse = true
-				break
-			}
+		if err := m.deleteTransientPayload(context.Background(), hash, released); err != nil {
+			log.Printf("Failed to clean up transient torrent payload: %s, err=%v", hash, err)
 		}
-		m.mu.Unlock()
-		current, exists := m.client.Torrent(metainfo.NewHashFromHex(hash))
-		payloadCanBeDeleted := !exists
-		if !inUse && exists && (released == nil || current == released) {
-			log.Printf("Dropping torrent: %s", hash)
-			current.Drop()
-			payloadCanBeDeleted = true
-		}
-		payloadDisposable := false
-		if !inUse && payloadCanBeDeleted && m.downloads != nil {
-			var stateErr error
-			payloadDisposable, stateErr = m.downloads.payloadDisposable(context.Background(), hash)
-			if stateErr != nil && !errors.Is(stateErr, ErrDownloadNotFound) {
-				log.Printf("Failed to inspect HLS preparation state: %s, err=%v", hash, stateErr)
-			}
-		}
-		if payloadDisposable {
-			if err := m.downloads.deletePayload(context.Background(), hash); err != nil {
-				log.Printf("Failed to delete transient torrent payload: %s, err=%v", hash, err)
-			} else {
-				m.notifyDownloadsChanged()
-			}
-		}
-		m.finishTorrentOperation(hash, operationDone)
 		close(done)
 	}()
 	return done
+}
+
+func (m *Manager) deleteTransientPayload(ctx context.Context, hash string, released *torrent.Torrent) error {
+	operationDone, err := m.reserveTorrentOperation(ctx, hash)
+	if err != nil {
+		return err
+	}
+	defer m.finishTorrentOperation(hash, operationDone)
+	m.mu.Lock()
+	inUse := m.torrents[hash] > 0
+	// A registered run may still be waiting to acquire its torrent reference.
+	for key, stream := range m.active {
+		if key.InfoHash == hash && !stream.completed {
+			inUse = true
+			break
+		}
+	}
+	m.mu.Unlock()
+	if inUse {
+		return nil
+	}
+	current, exists := m.client.Torrent(metainfo.NewHashFromHex(hash))
+	if exists {
+		if released != nil && current != released {
+			return nil
+		}
+		log.Printf("Dropping torrent: %s", hash)
+		current.Drop()
+	}
+	if m.downloads == nil {
+		return nil
+	}
+	disposable, err := m.downloads.payloadDisposable(ctx, hash)
+	if errors.Is(err, ErrDownloadNotFound) {
+		return nil
+	}
+	if err != nil || !disposable {
+		return err
+	}
+	if err := m.downloads.deletePayload(ctx, hash); err != nil {
+		return err
+	}
+	m.notifyDownloadsChanged()
+	return nil
 }
 
 func (m *Manager) dropTorrent(ctx context.Context, hash string) error {
