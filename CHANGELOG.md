@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.1](https://github.com/NLipatov/cinemator/compare/0.20.0...0.20.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **downloads:** keep cleared videos selectable ([#76](https://github.com/NLipatov/cinemator/issues/76)) ([9a1238c](https://github.com/NLipatov/cinemator/commit/9a1238c55a8349f09fc61d87f71b90a186b13702))
+
 ## [0.20.0](https://github.com/NLipatov/cinemator/compare/0.19.0...0.20.0) (2026-12-10)
 
 
