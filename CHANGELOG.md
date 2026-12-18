@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.2](https://github.com/NLipatov/cinemator/compare/0.20.1...0.20.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* **player:** restore playback position when reopening an episode ([4f03d07](https://github.com/NLipatov/cinemator/commit/4f03d07bf48acc3b89255c72de0928f895568d60))
+
 ## [0.20.1](https://github.com/NLipatov/cinemator/compare/0.20.0...0.20.1) (2026-12-11)
 
 
