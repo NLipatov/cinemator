@@ -902,22 +902,22 @@ import { t, setText, number, errorKey } from './i18n.js';
       });
     }
 
-    function openDownload(download, position = null, fileIndex = download?.selectedFileIndex) {
+    function openDownload(download, fileIndex, restart = false) {
       if (!download || !download.magnet || !download.files || download.files.length === 0) {
         showMsg('downloadsMsg', 'downloads.incomplete', true);
         return;
       }
       cancelFlowRequest();
       destroyVideoAndHls();
-      pendingResume = position ? { ...position, magnet: download.magnet } : null;
-      if (!position) {
+      const position = restart ? null : readPlaybackPosition(download);
+      pendingResume = position?.fileIndex === fileIndex ? { ...position, magnet: download.magnet } : null;
+      if (!pendingResume) {
         try { localStorage.removeItem(`cinemator-playback:${download.id}`); } catch {}
       }
       setActiveDownload(download.id);
       activeMagnet = download.magnet;
       setSourceOpen(false);
       setFileList(download.files);
-      fileIndex = position?.fileIndex ?? fileIndex;
       if (videoFiles.some(file => file.index === fileIndex)) selectedVideoIndex = fileIndex;
       $('step-files').style.display = '';
       resetTracks();
@@ -1153,12 +1153,10 @@ import { t, setText, number, errorKey } from './i18n.js';
       if (action === 'toggle-menu' || action === 'toggle-storage') return toggleDownloadMenu(button);
       const download = findDownload(id);
       if (action === 'open' || action === 'restart') {
-        savePlaybackPosition?.();
         const fileIndex = Number(button.closest('.download-row').dataset.fileIndex);
-        const position = action === 'open' ? readPlaybackPosition(download) : null;
         closeDownloadMenus();
         closeVideoMenu();
-        openDownload(download, position?.fileIndex === fileIndex ? position : null, fileIndex);
+        openDownload(download, fileIndex, action === 'restart');
       }
       if (action === 'extend') {
         closeDownloadMenus(true);
@@ -1379,7 +1377,7 @@ import { t, setText, number, errorKey } from './i18n.js';
       if (downloadID === null || downloadID === activeDownloadID && !$('playerWorkspace').hidden) {
         selectVideoFile(fileIndex);
       } else {
-        openDownload(findDownload(downloadID), null, fileIndex);
+        openDownload(findDownload(downloadID), fileIndex);
       }
     };
     for (const type of ['click', 'focusin']) document.addEventListener(type, event => {
