@@ -227,3 +227,13 @@ test("playback progress fits a narrow viewport and resume remains accessible wit
   expect(box.x + box.width).toBeLessThanOrEqual(320);
   await page.screenshot({ path: testInfo.outputPath("resume-large-text.png"), fullPage: true });
 });
+
+test("choosing the last watched episode from the card menu resumes it after reload", async ({ page }) => {
+  const row = await openPlayer(page);
+  await startVideo(page, row);
+  await seek(page, 42);
+  await page.reload();
+  await row.locator(".download-videos").click();
+  await page.getByRole("menuitemradio", { name: "Episode 2.mkv" }).click();
+  await expect.poll(() => page.locator("#video").evaluate(video => video.currentTime)).toBe(42);
+});
