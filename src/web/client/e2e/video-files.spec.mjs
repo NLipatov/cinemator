@@ -46,6 +46,7 @@ test('single-file cards and players omit the file switcher',async({page})=>{
  await expect(page.locator('#videoMenuButton')).toBeHidden();
  await expect(page.locator('#previousVideo')).toBeHidden();
  await expect(page.locator('#nextVideo')).toBeHidden();
+ await expect(page.locator('#autoplayNextRow')).toBeHidden();
  await expect(page.locator('#selectedFile')).toHaveText('02.mp4');
 });
 

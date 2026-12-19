@@ -27,7 +27,50 @@ async function chooseAudio(page, index) {
   await page.keyboard.press('Escape');
 }
 
+async function finishVideo(page) {
+  await page.locator('#video').evaluate(async video => {
+    video.currentTime = video.duration - 0.2;
+    await video.play();
+  });
+}
+
+test('disabling autoplay survives reload and leaves manual navigation available', async ({page}) => {
+  const row = await openPlayer(page, {files});
+  await row.locator('.download-open').click();
+  await ready(page, 1, 0);
+  const autoplay = page.getByRole('checkbox', {name: 'Autoplay next video'});
+  await autoplay.uncheck();
+  await page.reload();
+  await row.locator('.download-open').click();
+  await ready(page, 1, 0);
+  await expect(autoplay).not.toBeChecked();
+  await finishVideo(page);
+  await expect(page.locator('#video')).toHaveJSProperty('ended', true);
+  await page.locator('#nextVideo').click();
+  await ready(page, 2, 0);
+});
+
 for (const source of ['HLS', 'native']) {
+  test(`${source}: autoplay follows list order by default and stops at the last video`, async ({page}) => {
+    const row = await openPlayer(page, {source, files, tracks: 2});
+    await row.locator('.download-open').click();
+    await ready(page, 1, 0);
+    await chooseAudio(page, 1);
+    const autoplay = page.getByRole('checkbox', {name: 'Autoplay next video'});
+    await expect(autoplay).toBeChecked();
+    // Restore the production autoplay attribute disabled by the fixture.
+    await page.locator('#video').evaluate(video => { video.autoplay = true; });
+    await finishVideo(page);
+    await ready(page, 2, 1);
+    await expect(page.locator('#video')).toHaveJSProperty('paused', false);
+    await finishVideo(page);
+    await ready(page, 3, 1);
+    await expect(autoplay).toBeHidden();
+    await finishVideo(page);
+    await expect(page.locator('#video')).toHaveJSProperty('ended', true);
+    await ready(page, 3, 1);
+  });
+
   test(`${source}: the chosen audio follows next, previous, the file menu and reload`, async ({page}) => {
     const row = await openPlayer(page, {source, files, tracks: 2});
     const requests = streams(page);

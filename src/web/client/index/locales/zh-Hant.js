@@ -50,6 +50,7 @@ export default {
   'player.video': '影片',
   'player.videoPosition': '影片：{index}/{count}',
   'player.previousVideo': '上一部影片',
+  'player.autoplayNext': '自動播放下一部影片',
   'player.nextVideo': '下一部影片',
   'player.soundValue': '聲音：{value}',
   'player.subtitlesValue': '字幕：{value}',

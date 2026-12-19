@@ -50,6 +50,7 @@ export default {
   'player.video': 'Видео',
   'player.videoPosition': 'Видео: {index}/{count}',
   'player.previousVideo': 'Предыдущее видео',
+  'player.autoplayNext': 'Автоматически включать следующее видео',
   'player.nextVideo': 'Следующее видео',
   'player.soundValue': 'Звук: {value}',
   'player.subtitlesValue': 'Субтитры: {value}',
