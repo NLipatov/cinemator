@@ -59,10 +59,19 @@ for (const source of ['HLS', 'native']) {
     const autoplay = page.getByRole('checkbox', {name: 'Autoplay next video'});
     await expect(autoplay).toBeChecked();
     // Restore the production autoplay attribute disabled by the fixture.
-    await page.locator('#video').evaluate(video => { video.autoplay = true; });
+    const video = page.locator('#video');
+    await video.evaluate(element => {
+      element.autoplay = true;
+      element.volume = 0.2;
+      element.muted = true;
+      element.playbackRate = 1.5;
+    });
     await finishVideo(page);
     await ready(page, 2, 1);
-    await expect(page.locator('#video')).toHaveJSProperty('paused', false);
+    await expect(video).toHaveJSProperty('paused', false);
+    await expect(video).toHaveJSProperty('volume', 0.2);
+    await expect(video).toHaveJSProperty('muted', true);
+    await expect(video).toHaveJSProperty('playbackRate', 1.5);
     await finishVideo(page);
     await ready(page, 3, 1);
     await expect(autoplay).toBeHidden();

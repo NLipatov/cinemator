@@ -184,13 +184,21 @@ import { t, setText, number, errorKey } from './i18n.js';
     function destroyVideoAndHls({ resetLayout = true } = {}) {
       savePlaybackPosition?.();
       savePlaybackPosition = null;
+      const oldVideo = $('video');
+      const { volume, muted, playbackRate } = oldVideo;
       if (hls) { hls.destroy(); hls = null; }
       if (resetLayout) document.body.classList.remove('has-player');
-      const oldVideo = $('video');
       oldVideo.pause();
       oldVideo.removeAttribute('src');
       oldVideo.load();
       const newVideo = oldVideo.cloneNode(false);
+      if (!resetLayout) {
+        newVideo.volume = volume;
+        newVideo.muted = muted;
+        // Loading a source resets playbackRate to defaultPlaybackRate.
+        newVideo.defaultPlaybackRate = playbackRate;
+        newVideo.playbackRate = playbackRate;
+      }
       newVideo.style.opacity = '';
       oldVideo.parentNode.replaceChild(newVideo, oldVideo);
       newVideo.id = 'video';
