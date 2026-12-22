@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.21.0](https://github.com/NLipatov/cinemator/compare/0.20.2...0.21.0) (2026-12-22)
+
+
+### Features
+
+* **player:** autoplay the next video by default ([a1b2f72](https://github.com/NLipatov/cinemator/commit/a1b2f722f2d80baf6f786ece43a760c4c7d29aa7))
+* **player:** autoplay the next video by default ([8f6c4f8](https://github.com/NLipatov/cinemator/commit/8f6c4f8e4fb40ea11cf839f441d27c768ec76833))
+
+
+### Bug Fixes
+
+* **player:** preserve volume, mute and playback speed between videos ([daed6b3](https://github.com/NLipatov/cinemator/commit/daed6b34722f88c5207642b4399b1fae97c4b457))
+
 ## [0.20.2](https://github.com/NLipatov/cinemator/compare/0.20.1...0.20.2) (2026-12-18)
 
 
