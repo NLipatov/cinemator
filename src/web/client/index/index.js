@@ -184,13 +184,21 @@ import { t, setText, number, errorKey } from './i18n.js';
     function destroyVideoAndHls({ resetLayout = true } = {}) {
       savePlaybackPosition?.();
       savePlaybackPosition = null;
+      const oldVideo = $('video');
+      const { volume, muted, playbackRate } = oldVideo;
       if (hls) { hls.destroy(); hls = null; }
       if (resetLayout) document.body.classList.remove('has-player');
-      const oldVideo = $('video');
       oldVideo.pause();
       oldVideo.removeAttribute('src');
       oldVideo.load();
       const newVideo = oldVideo.cloneNode(false);
+      if (!resetLayout) {
+        newVideo.volume = volume;
+        newVideo.muted = muted;
+        // Loading a source resets playbackRate to defaultPlaybackRate.
+        newVideo.defaultPlaybackRate = playbackRate;
+        newVideo.playbackRate = playbackRate;
+      }
       newVideo.style.opacity = '';
       oldVideo.parentNode.replaceChild(newVideo, oldVideo);
       newVideo.id = 'video';
@@ -449,6 +457,9 @@ import { t, setText, number, errorKey } from './i18n.js';
         if (!video.paused && performance.now() - lastSavedAt >= 5000) savePosition();
       });
       for (const event of ['pause', 'seeked', 'ended']) video.addEventListener(event, savePosition);
+      video.addEventListener('ended', () => {
+        if (video === $('video') && autoplayNext.checked) navigateVideo(1);
+      });
     }
 
     function updateDownloadSamples(downloads) {
@@ -1475,6 +1486,7 @@ import { t, setText, number, errorKey } from './i18n.js';
       navigation.hidden = videoFiles.length <= 1;
       $('previousVideo').disabled = index <= 0;
       $('nextVideo').disabled = index < 0 || index >= videoFiles.length - 1;
+      $('autoplayNextRow').hidden = $('nextVideo').disabled;
       setText($('videoMenuLabel'), 'player.videoPosition', { index: index + 1, count: videoFiles.length });
       if (navigation.hidden && navigationFocused) $('closePlayer').focus({ preventScroll: true });
       updateMediaSession();
@@ -1491,6 +1503,11 @@ import { t, setText, number, errorKey } from './i18n.js';
     }
     $('previousVideo').onclick = () => navigateVideo(-1);
     $('nextVideo').onclick = () => navigateVideo(1);
+    const autoplayNext = $('autoplayNext');
+    try { autoplayNext.checked = localStorage.getItem('cinemator-autoplay-next') !== 'false'; } catch {}
+    autoplayNext.onchange = () => {
+      try { localStorage.setItem('cinemator-autoplay-next', String(autoplayNext.checked)); } catch {}
+    };
 
     function updateMediaSession() {
       const session = navigator.mediaSession;
